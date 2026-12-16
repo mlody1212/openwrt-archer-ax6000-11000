@@ -83,14 +83,34 @@ In a tree that built the AX6000 before, run `make package/base-files/clean` firs
 only the preinit address changes, and the image would keep the old one.
 
 Image: `bin/targets/bcm4908/generic/openwrt-bcm4908-generic-tplink_archer-ax6000-v1-squashfs.bin`. The build also
-makes images for the other boards of the target (other vendors' boards and the LAN 5-8 variants); use the one for
-your board (Archer AX11000 v1: `...-tplink_archer-ax11000-v1-squashfs.bin`, made only when its cferam is in the tree).
+makes images for the other boards of the target (other vendors' boards and the LAN 5-8 variants, see "2.5G WAN or
+LAN 5-8" below); use the one for your board (Archer AX11000 v1: `...-tplink_archer-ax11000-v1-squashfs.bin`, made
+only when its cferam is in the tree).
 
 **Kernel size:** the CFE loads the kernel at 0x80000 and the device tree at 0xf00000, so the kernel in memory
 (`_end` - `_text` of `vmlinux`, BSS included) must stay below 0xe80000; on 6.18 `CONFIG_LOG_BUF_SHIFT=18` keeps it at
 0xda0000. A bigger kernel overwrites the device tree and the router stops right after the CFE, without a message.
 Check it after adding kernel options:
 `readelf -sW build_dir/target-*/linux-bcm4908_generic/linux-6.18.*/vmlinux | grep -E ' (_text|_end)$'`.
+
+## 2.5G WAN or LAN 5-8
+
+Port 7 of the switch in the BCM4908 leads either to the 2.5G WAN PHY or to a second switch, the BCM53134 behind
+sockets 5-8. Without the Runner only one of them can carry traffic, and the device tree decides which at boot, so
+every build makes three images for each board:
+
+- `...-tplink_archer-ax6000-v1-squashfs.bin`: the 2.5G WAN and LAN sockets 1-4; sockets 5-8 carry no traffic.
+- `...-tplink_archer-ax6000-v1-lan58-squashfs.bin`: LAN sockets 1-8, with 5-8 as one switched group (per-port VLANs
+  on the LuCI page "BCM53134"); the WAN moves to socket 1, at 1 Gb/s. Not tested on hardware yet.
+- `...-tplink_archer-ax6000-v1-lan58dsa-squashfs.bin`: the same, with sockets 5-8 as separate ports `lan5`-`lan8`.
+  Tested briefly on an earlier version.
+
+The Archer AX11000 v1 has the same three (`...-tplink_archer-ax11000-v1...`). To change, flash the other image without
+keeping the settings (`sysupgrade -n`): each variant's network setup is made at the first boot with a fresh
+configuration.
+
+There is no switch between them in software, because with the Runner the 2.5G WAN and LAN 5-8 worked at the same
+time: its driver, which will follow later, makes the choice unnecessary.
 
 ## Flashing
 
