@@ -1,0 +1,14 @@
+{
+	"admin/network/bcm53134": {
+		"title": "Switch LAN5-8 (53134)",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "bcm53134"
+		},
+		"depends": {
+			"acl": [ "luci-app-bcm53134" ],
+			"uci": { "bcm53134": true }
+		}
+	}
+}

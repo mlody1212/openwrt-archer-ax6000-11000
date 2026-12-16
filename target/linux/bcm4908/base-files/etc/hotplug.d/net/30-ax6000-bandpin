@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# Re-apply band pins as soon as an AP interface appears (task #75).
+#
+# The timer in /etc/init.d/wifiband would get there eventually, but "eventually"
+# is up to the refresh interval - ten minutes by default - and during that window
+# a pinned device is free to sit on the band it was supposed to be kept off.
+# A `wifi reload` is exactly the case that hits this.
+
+[ "$ACTION" = "add" ] || return 0
+[ -x /usr/sbin/ax6000-bandpin ] || return 0
+
+# The netdev name is in $INTERFACE (and $DEVICENAME); $DEVICE is empty for
+# net events - checked on the router 2026-09-25, so until then this never ran.
+case "$INTERFACE" in
+phy*-ap* | wlan*) ;;
+*) return 0 ;;
+esac
+
+# hostapd registers its ubus object a moment after the netdev shows up, so give
+# it time; without the delay the bans land nowhere and fail silently.
+(
+	sleep 5
+	/usr/sbin/ax6000-bandpin apply
+) >/dev/null 2>&1 &

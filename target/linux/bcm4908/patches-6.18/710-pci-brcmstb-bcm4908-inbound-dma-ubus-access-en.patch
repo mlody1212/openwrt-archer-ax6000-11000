@@ -1,0 +1,43 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sun, 12 Jul 2026 00:00:00 +0000
+Subject: [PATCH] PCI: brcmstb: set the UBUS inbound window on BCM4908
+
+set_inbound_win_registers() programs the UBUS BAR remap (which maps the
+accepted inbound PCI address to the internal DRAM address and, crucially,
+sets ACCESS_EN) only for BCM7712. On BCM4908 mainline wrote RC_BAR alone,
+so inbound DMA never had ACCESS_EN: an endpoint reading or writing host
+memory was dropped and read back 0xdeaddead.
+
+No mainline BCM4908 board exercised PCIe inbound DMA before - WAN, LAN and
+USB do not go through PCIe - so the gap went unnoticed. It shows up as soon
+as the BCM43684 WiFi endpoint tries to DMA the msgbuf rings.
+
+HW-tested on TP-Link Archer AX6000 v1: without this the dongle reads
+0xdeaddead from every ring; with it the data path works.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+
+--- a/drivers/pci/controller/pcie-brcmstb.c
++++ b/drivers/pci/controller/pcie-brcmstb.c
+@@ -1053,10 +1053,17 @@ static void set_inbound_win_registers(st
+ 		/*
+ 		 * Most STB chips:
+ 		 *     Do nothing.
+-		 * 7712:
+-		 *     All of their BARs need to be set.
++		 * 7712 (and BCM4908):
++		 *     All of their BARs need to be set. The UBUS BAR remap maps the
++		 *     accepted inbound PCI address to the internal (DRAM) address AND
++		 *     sets ACCESS_EN. On BCM4908 mainline only wrote RC_BAR (no UBUS
++		 *     remap), so inbound DMA never had ACCESS_EN -> an endpoint (43684
++		 *     WiFi) writing/reading host memory was dropped and it read back
++		 *     0xdeaddead. No mainline BCM4908 board exercised PCIe inbound DMA
++		 *     before, so this gap went unnoticed. (WAN/LAN/USB don't use PCIe.)
+ 		 */
+-		if (pcie->cfg->soc_base == BCM7712) {
++		if (pcie->cfg->soc_base == BCM7712 ||
++		    pcie->cfg->soc_base == BCM4908) {
+ 			/* BUS remap register settings */
+ 			reg_offset = brcm_ubus_reg_offset(i);
+ 			tmp = lower_32_bits(cpu_addr) & ~0xfff;

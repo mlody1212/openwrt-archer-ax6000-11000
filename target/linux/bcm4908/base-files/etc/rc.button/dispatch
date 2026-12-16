@@ -1,0 +1,110 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# Configurable button-action dispatcher (task #49).
+# Sourced by /etc/rc.button/<btn> with the uci section name as $1, after the
+# caller has done `config_load buttons`. Button hotplug env:
+#   $ACTION = pressed | released | timeout ; $SEEN = seconds the button was held.
+
+_sec="$1"
+config_get _en "$_sec" enabled 1
+config_get _act "$_sec" action none
+# task #49: always log the raw press (before enable/action gating) so buttons
+# can be verified live with `logread -f | grep button`.
+logger -t button "press: sec=$_sec action=${ACTION:-?} seen=${SEEN:-0} enabled=$_en act=$_act"
+[ "$_en" = 1 ] || return 0
+
+_btn_radios() {
+	uci -q show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'
+}
+
+# Set every radio to a known state (1 = disabled). Separate from the toggle
+# because "off" on a button that might get pressed twice should stay off.
+_btn_wifi_set() {
+	local _want="$1" _d _changed=0
+
+	for _d in $(_btn_radios); do
+		[ "$(uci -q get "wireless.$_d.disabled")" = "$_want" ] && continue
+		uci -q set "wireless.$_d.disabled=$_want"
+		_changed=1
+	done
+	[ "$_changed" = 1 ] && { uci -q commit wireless; wifi reload; }
+}
+
+_btn_toggle_wifi() {
+	local _d _changed=0
+	for _d in $(_btn_radios); do
+		if [ "$(uci -q get "wireless.$_d.disabled")" = 1 ]; then
+			uci -q set "wireless.$_d.disabled=0"
+		else
+			uci -q set "wireless.$_d.disabled=1"
+		fi
+		_changed=1
+	done
+	[ "$_changed" = 1 ] && { uci -q commit wireless; wifi reload; }
+}
+
+case "$_act" in
+none)
+	return 0
+	;;
+reset)	# stock behaviour: short press reboots, hold >=5s factory-resets
+	[ "$ACTION" = released ] || return 0
+	if [ "${SEEN:-0}" -ge 5 ]; then
+		logger -t button "reset: factory reset (held ${SEEN}s)"
+		jffs2reset -y && reboot &
+	elif [ "${SEEN:-0}" -lt 1 ]; then
+		logger -t button "reset: reboot"
+		sync; reboot
+	fi
+	;;
+reboot)
+	[ "$ACTION" = released ] && { logger -t button "$_sec: reboot"; sync; reboot; }
+	;;
+wifi)
+	[ "$ACTION" = released ] && { logger -t button "$_sec: toggle wifi"; _btn_toggle_wifi; }
+	;;
+wifi_on)
+	[ "$ACTION" = released ] && { logger -t button "$_sec: wifi on"; _btn_wifi_set 0; }
+	;;
+wifi_off)
+	[ "$ACTION" = released ] && { logger -t button "$_sec: wifi off"; _btn_wifi_set 1; }
+	;;
+wifi_restart)
+	[ "$ACTION" = released ] || return 0
+	logger -t button "$_sec: wifi restart"
+	wifi reload
+	;;
+leds)	# night mode: all LEDs off. Same effect as the dedicated LED button.
+	#
+	# The canonical copy of this logic lives in the led-ax6000 package, in
+	# /etc/hotplug.d/button/ (led.button.hotplug), which serves the physical LED
+	# button on GPIO22. It is repeated here so the action can be bound to ANY
+	# button - keep the two in step.
+	#
+	# Turning night mode ON calls `led-ax6000 off` directly instead of relying on
+	# the init reload: reload is stop+start, and the state machine only repaints
+	# on its next tick (ledcenter.globals.interval, 20 s by default), so a plain
+	# reload would leave the LEDs lit for up to that long after the press.
+	[ "$ACTION" = released ] || return 0
+	if [ "$(uci -q get ledcenter.globals.night_off)" = 1 ]; then
+		_night=0
+	else
+		_night=1
+	fi
+	uci -q set ledcenter.globals.night_off="$_night"
+	uci -q commit ledcenter
+	logger -t button "$_sec: leds -> night_off=$_night"
+	if [ "$_night" = 1 ]; then
+		/usr/bin/led-ax6000 off
+	else
+		/etc/init.d/led-ax6000 reload
+	fi
+	;;
+*)
+	# Includes the old "custom" action, dropped deliberately - see the note in
+	# /etc/config/buttons. An unknown action does nothing, which is the right
+	# outcome for a config left over from an older image.
+	logger -t button "$_sec: unknown action '$_act'"
+	;;
+esac

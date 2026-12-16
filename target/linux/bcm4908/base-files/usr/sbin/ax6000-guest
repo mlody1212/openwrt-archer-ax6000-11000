@@ -1,0 +1,219 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# Guest WiFi network for the Archer AX6000 (task #57, driver patch 747).
+#
+#   ax6000-guest on <ssid> [key] [2g|5g|both]   write the config (open without a key;
+#                                               both bands unless one is named)
+#   ax6000-guest off                            disable the guest BSSes, keep the config
+#   ax6000-guest status                         config, clients, and the leak check
+#
+# A second BSS on each radio (the stock firmware had one on 2.4 GHz only), both
+# bridged into their own network "guest" (192.168.3.1/24, DHCP), in a firewall
+# zone that may reach the internet but not the router's other networks, with
+# client isolation on. Nothing is applied here: "on" and "off" only write the
+# config and say how to apply it, because applying restarts WiFi.
+#
+# Before relying on it, run "status" with a guest client connected. The frames
+# of a guest client must arrive on the guest interface; if the driver or the
+# firmware handed them to the main BSS, the client would appear in the LAN
+# bridge's forwarding table, and "status" reports that as a LEAK.
+
+GUEST_NET=192.168.3.1
+
+radio_of() {	# <2g|5g>
+	uci -q show wireless |
+		sed -n "s/^wireless\.\([^.]*\)\.band='$1'$/\1/p" | head -n 1
+}
+
+# BSSID for the guest BSS: the radio's main AP address with bit 0 of the last
+# octet flipped. The Broadcom MAC recognises the BSSes of one radio through an
+# address mask over the low bits, so every BSS must share the main one's block of
+# eight addresses. Out of it, beacons still go out but the chip drops what
+# clients send to the guest BSSID: on 2026-09-27 a guest at ...:ae next to a main
+# AP pinned to ...:b0 answered no authentication at all. Stock TP-Link keeps all
+# BSSes of a radio in one such block too.
+guest_mac() {
+	local radio="$1" ap main last
+
+	for ap in $(uci -q show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do
+		case "$ap" in guest_*) continue ;; esac
+		[ "$(uci -q get "wireless.$ap.device")" = "$radio" ] || continue
+		main="$(uci -q get "wireless.$ap.macaddr")"
+		[ -n "$main" ] && break
+	done
+	[ -n "$main" ] || return 1
+	last=$(( 0x${main##*:} ^ 1 ))
+	printf '%s:%02x\n' "${main%:*}" "$last"
+}
+
+# the guest wifi-iface on one band
+setup_band() {
+	local band="$1" ssid="$2" key="$3" radio mac sec="guest_$1"
+
+	radio=$(radio_of "$band")
+	[ -n "$radio" ] || { echo "no $band radio in /etc/config/wireless" >&2; return 1; }
+	mac=$(guest_mac "$radio") ||
+		{ echo "the main AP on $radio has no macaddr to derive the guest BSSID from" >&2; return 1; }
+
+	uci -q batch <<-EOF
+		set wireless.$sec=wifi-iface
+		set wireless.$sec.device='$radio'
+		set wireless.$sec.mode='ap'
+		set wireless.$sec.network='guest'
+		set wireless.$sec.ssid='$ssid'
+		set wireless.$sec.isolate='1'
+		set wireless.$sec.macaddr='$mac'
+		set wireless.$sec.disabled='0'
+	EOF
+	if [ -n "$key" ]; then
+		uci -q set "wireless.$sec.encryption=psk2"
+		uci -q set "wireless.$sec.key=$key"
+	else
+		uci -q set "wireless.$sec.encryption=none"
+		uci -q delete "wireless.$sec.key"
+	fi
+	echo "  $band: $radio, BSSID $mac"
+}
+
+setup() {
+	local ssid="$1" key="$2" bands="$3" b
+
+	case "$bands" in
+	""|both) bands="2g 5g" ;;
+	2g|5g) ;;
+	*) echo "band must be 2g, 5g or both" >&2; return 1 ;;
+	esac
+
+	uci -q batch <<-EOF
+		set network.guest_dev=device
+		set network.guest_dev.type='bridge'
+		set network.guest_dev.name='br-guest'
+		set network.guest=interface
+		set network.guest.proto='static'
+		set network.guest.device='br-guest'
+		set network.guest.ipaddr='$GUEST_NET'
+		set network.guest.netmask='255.255.255.0'
+
+		set dhcp.guest=dhcp
+		set dhcp.guest.interface='guest'
+		set dhcp.guest.start='100'
+		set dhcp.guest.limit='150'
+		set dhcp.guest.leasetime='2h'
+
+		set firewall.guest=zone
+		set firewall.guest.name='guest'
+		set firewall.guest.network='guest'
+		set firewall.guest.input='REJECT'
+		set firewall.guest.output='ACCEPT'
+		set firewall.guest.forward='REJECT'
+		set firewall.guest_wan=forwarding
+		set firewall.guest_wan.src='guest'
+		set firewall.guest_wan.dest='wan'
+		set firewall.guest_dhcp=rule
+		set firewall.guest_dhcp.name='Guest-DHCP'
+		set firewall.guest_dhcp.src='guest'
+		set firewall.guest_dhcp.proto='udp'
+		set firewall.guest_dhcp.dest_port='67-68'
+		set firewall.guest_dhcp.target='ACCEPT'
+		set firewall.guest_dns=rule
+		set firewall.guest_dns.name='Guest-DNS'
+		set firewall.guest_dns.src='guest'
+		set firewall.guest_dns.proto='tcp udp'
+		set firewall.guest_dns.dest_port='53'
+		set firewall.guest_dns.target='ACCEPT'
+	EOF
+
+	echo "guest network '$ssid' ($([ -n "$key" ] && echo WPA2 || echo open)):"
+	for b in 2g 5g; do
+		case " $bands " in
+		*" $b "*) setup_band "$b" "$ssid" "$key" || return 1 ;;
+		*) uci -q set "wireless.guest_$b.disabled=1" 2>/dev/null ;;
+		esac
+	done
+
+	uci -q commit network
+	uci -q commit dhcp
+	uci -q commit firewall
+	uci -q commit wireless
+	echo "Apply with a reboot, or: /etc/init.d/network reload; /etc/init.d/firewall reload;"
+	echo "/etc/init.d/dnsmasq reload; wifi (both restart WiFi)."
+}
+
+guest_ssid() {
+	uci -q get wireless.guest_2g.ssid || uci -q get wireless.guest_5g.ssid
+}
+
+# the netdevs hostapd runs the guest BSSes on, from their ubus objects
+guest_ifaces() {
+	local i ssid found=1
+
+	ssid=$(guest_ssid)
+	for i in $(ubus list 2>/dev/null | sed -n 's/^hostapd\.\(.*\)$/\1/p'); do
+		[ "$(ubus call "hostapd.$i" get_status 2>/dev/null |
+			jsonfilter -e '@.ssid')" = "$ssid" ] || continue
+		echo "$i"
+		found=0
+	done
+	return $found
+}
+
+status() {
+	local iface ifaces b m leak=0
+
+	if [ -z "$(guest_ssid)" ]; then
+		echo "no guest network configured"
+		return 0
+	fi
+	echo "guest network: '$(guest_ssid)'"
+	for b in 2g 5g; do
+		[ "$(uci -q get "wireless.guest_$b")" = wifi-iface ] || continue
+		echo "  $b: $([ "$(uci -q get "wireless.guest_$b.disabled")" = 1 ] && echo disabled || echo enabled)," \
+			"BSSID $(uci -q get "wireless.guest_$b.macaddr"), isolate=$(uci -q get "wireless.guest_$b.isolate")"
+	done
+
+	ifaces=$(guest_ifaces) || { echo "not running (no hostapd BSS with that SSID)"; return 0; }
+	for iface in $ifaces; do
+	echo "running on $iface, bridge $(basename "$(readlink "/sys/class/net/$iface/master")")"
+
+	for m in $(ubus call "hostapd.$iface" get_clients 2>/dev/null |
+		   sed -n 's/.*"\([0-9a-f:]\{17\}\)": {.*/\1/p'); do
+		# busybox brctl: "port  mac  is-local  ageing"
+		if brctl showmacs br-lan 2>/dev/null | awk '{ print $2 }' |
+			grep -qix "$m"; then
+			echo "  $m  LEAK: seen in br-lan"
+			leak=1
+		else
+			echo "  $m  ok"
+		fi
+	done
+	done
+	[ "$leak" = 0 ] || { echo "guest frames reach the LAN bridge - turn the guest network off"; return 2; }
+}
+
+case "$1" in
+on)
+	[ -n "$2" ] || { echo "usage: $0 on <ssid> [key] [2g|5g|both]" >&2; exit 1; }
+	case "$2" in
+	*"'"* | *"
+"*) echo "the SSID must not contain ' or a line break" >&2; exit 1 ;;
+	esac
+	[ -z "$3" ] || [ ${#3} -ge 8 ] || { echo "a WPA2 key needs at least 8 characters" >&2; exit 1; }
+	setup "$2" "$3" "$4"
+	;;
+off)
+	for b in 2g 5g; do
+		[ "$(uci -q get "wireless.guest_$b")" = wifi-iface ] &&
+			uci -q set "wireless.guest_$b.disabled=1"
+	done
+	uci -q commit wireless
+	echo "guest BSSes disabled in the config; apply with 'wifi' (restarts WiFi) or a reboot"
+	;;
+status)
+	status
+	;;
+*)
+	echo "usage: $0 {on <ssid> [key] [2g|5g|both]|off|status}" >&2
+	exit 1
+	;;
+esac

@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# AX6000 LED button (GPIO22, KEY_LIGHTS_TOGGLE -> BUTTON=lights_toggle).
+#
+# The night-mode toggle itself lives in /etc/rc.button/dispatch as the "leds"
+# action (task #64); this only routes the button there. It used to carry its own
+# copy of the uci-toggle-then-led-ax6000-off sequence, so the same logic existed
+# in two places and could drift apart. Worse, if the "leds" action were ever also
+# assigned to this button, both copies would fire and cancel out - two toggles
+# leave night mode exactly where it started.
+#
+# The uci section is 'led'; see /etc/config/buttons for the action list.
+[ "$BUTTON" = "lights_toggle" ] || return 0
+
+. /lib/functions.sh
+config_load buttons
+. /etc/rc.button/dispatch led

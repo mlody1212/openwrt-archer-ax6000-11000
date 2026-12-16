@@ -1,0 +1,120 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Tue, 29 Sep 2026 17:50:00 +0200
+Subject: [PATCH] Bluetooth: hci_bcm: add the BCM20704A2
+
+The TP-Link Archer AX6000 has a Broadcom BCM20704A2 on the BCM4908's high
+speed UART, with BT_REG_ON on a GPIO. It needs two things hci_bcm does not
+do for the BCM20702A1, so it gets a compatible and device data of its own.
+
+RTS driven on open. The port is already open when hci_bcm powers the
+controller up, and the UART asserts RTS by hardware flow control. The
+datasheet (CYW20704, 002-14786 Rev. *H, 9.2.1 Startup Timing) says: "To
+prevent booting up into autobaud mode when using UART transport,
+BT_UART_CTS_N low requires at least 50ms delay from reset released high."
+Booted with CTS_N low, the controller answered the first command and
+nothing after it. drive_rts_on_open keeps RTS deasserted for the 100 ms of
+power-up; with it the controller answers everything.
+
+Time to switch rates. After it answers Update UART Baud Rate (0xfc18) at
+the old rate, the controller needs 30 to 40 ms before it takes data at the
+new one; what the host sends earlier is lost (and the controller reports a
+hardware error). hci_bcm switched the host at once and the next command
+timed out. The new baudrate_delay_ms keeps the host at the old rate that
+long: 50 ms for this device.
+
+Measured on the router with a test module driving the controller itself:
+powered up with RTS asserted - HCI_Reset answered, then neither 0xfc18 nor
+HCI_Read_Local_Version (first command 120 ms or 1 s after power-up alike);
+with RTS deasserted - all answered. 0xfc18 to 2 Mbit/s on the ROM firmware,
+host switched 0, 2, 5, 10 or 30 ms after the answer - no answer at the new
+rate; 40, 50 or 100 ms - answered, and back to 115200 the same way.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/Documentation/devicetree/bindings/net/bluetooth/brcm,bluetooth.yaml
++++ b/Documentation/devicetree/bindings/net/bluetooth/brcm,bluetooth.yaml
+@@ -21,6 +21,7 @@ properties:
+           - const: brcm,bcm4329-bt
+       - enum:
+           - brcm,bcm20702a1
++          - brcm,bcm20704a2
+           - brcm,bcm4329-bt
+           - brcm,bcm4330-bt
+           - brcm,bcm4334-bt
+--- a/drivers/bluetooth/hci_bcm.c
++++ b/drivers/bluetooth/hci_bcm.c
+@@ -56,6 +56,9 @@
+  * @no_uart_clock_set: UART clock set command for >3Mbps mode is unavailable
+  * @max_autobaud_speed: max baudrate supported by device in autobaud mode
+  * @max_speed: max baudrate supported
++ * @baudrate_delay_ms: time the controller takes to switch its UART to a new
++ *	rate after answering Update UART Baud Rate; the host stays at the old
++ *	rate until then
+  */
+ struct bcm_device_data {
+ 	bool	no_early_set_baudrate;
+@@ -63,6 +66,7 @@ struct bcm_device_data {
+ 	bool	no_uart_clock_set;
+ 	u32	max_autobaud_speed;
+ 	u32	max_speed;
++	u32	baudrate_delay_ms;
+ };
+ 
+ /**
+@@ -108,6 +112,7 @@ struct bcm_device_data {
+  * @pcm_int_params: keep the initial PCM configuration
+  * @use_autobaud_mode: start Bluetooth device in autobaud mode
+  * @max_autobaud_speed: max baudrate supported by device in autobaud mode
++ * @baudrate_delay_ms: time the device takes to switch to a new UART rate
+  */
+ struct bcm_device {
+ 	/* Must be the first member, hci_serdev.c expects this. */
+@@ -149,6 +154,7 @@ struct bcm_device {
+ 	bool			use_autobaud_mode;
+ 	u8			pcm_int_params[5];
+ 	u32			max_autobaud_speed;
++	u32			baudrate_delay_ms;
+ };
+ 
+ /* generic bcm uart resources */
+@@ -222,6 +228,12 @@ static int bcm_set_baudrate(struct hci_u
+ 
+ 	kfree_skb(skb);
+ 
++	/* Some devices switch well after the Command Complete, and anything
++	 * the host sends at the new rate before that is lost.
++	 */
++	if (bcm->dev && bcm->dev->baudrate_delay_ms)
++		msleep(bcm->dev->baudrate_delay_ms);
++
+ 	return 0;
+ }
+ 
+@@ -1554,6 +1566,7 @@ static int bcm_serdev_probe(struct serde
+ 		bcmdev->no_early_set_baudrate = data->no_early_set_baudrate;
+ 		bcmdev->drive_rts_on_open = data->drive_rts_on_open;
+ 		bcmdev->no_uart_clock_set = data->no_uart_clock_set;
++		bcmdev->baudrate_delay_ms = data->baudrate_delay_ms;
+ 		if (data->max_speed && bcmdev->oper_speed > data->max_speed)
+ 			bcmdev->oper_speed = data->max_speed;
+ 	}
+@@ -1573,6 +1586,11 @@ static struct bcm_device_data bcm4354_de
+ 	.no_early_set_baudrate = true,
+ };
+ 
++static struct bcm_device_data bcm20704a2_device_data = {
++	.drive_rts_on_open = true,
++	.baudrate_delay_ms = 50,
++};
++
+ static struct bcm_device_data bcm43438_device_data = {
+ 	.drive_rts_on_open = true,
+ };
+@@ -1587,6 +1605,7 @@ static struct bcm_device_data cyw55572_d
+ 
+ static const struct of_device_id bcm_bluetooth_of_match[] = {
+ 	{ .compatible = "brcm,bcm20702a1" },
++	{ .compatible = "brcm,bcm20704a2", .data = &bcm20704a2_device_data },
+ 	{ .compatible = "brcm,bcm4329-bt" },
+ 	{ .compatible = "brcm,bcm4330-bt" },
+ 	{ .compatible = "brcm,bcm4334-bt" },

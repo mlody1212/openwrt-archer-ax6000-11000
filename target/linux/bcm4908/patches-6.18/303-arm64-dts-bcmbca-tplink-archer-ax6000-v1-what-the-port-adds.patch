@@ -1,0 +1,339 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] arm64: dts: bcmbca: tplink-archer-ax6000-v1: what the port adds
+
+The board DTS itself comes from Linux 7.5 (030: commit 5922e72ae0d5 in
+the devicetree-arm64/next branch of Broadcom/stblinux, in Florian
+Fainelli's pull request for 7.5). This adds what the port needs on top
+of it:
+  - names lan1-lan4 for SF2 ports 0-3, as the port has always used them
+    (upstream: lan4-lan1, the numbers on the case; socket 1 is SF2
+    port 3), so that the configurations stay as they are; the ports page
+    translates
+  - port 7 to the SerDes and the BCM54991E 2.5G WAN PHY (Clause 45, MDIO
+    0x1d), its MDIO pins, and the SF2 as DSA switch 0 of tree 0
+  - PCIe0 and PCIe1 for the two BCM43684 radios, with the MSI controller
+    of each port
+  - Bluetooth (BCM20704) on the HS-UART
+  - the LED controller on I2C (0x10) and the PVTMON node
+  - the NAND partitions with the TP-Link data and the WLAN calibration
+  - notes on the buttons, the MAC addresses and the USB ports
+
+Together with 030 this gives the same DTS as the earlier 303, byte for
+byte.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-tplink-archer-ax6000-v1.dts
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-tplink-archer-ax6000-v1.dts
+@@ -2,6 +2,7 @@
+ 
+ #include <dt-bindings/gpio/gpio.h>
+ #include <dt-bindings/input/input.h>
++#include <dt-bindings/leds/common.h>
+ 
+ #include "bcm4908.dtsi"
+ 
+@@ -14,6 +15,13 @@
+ 		reg = <0x00 0x00 0x00 0x40000000>;
+ 	};
+ 
++	/*
++	 * GPIO buttons - CONFIRMED ON HARDWARE by a live press-test on stock (router #2
++	 * over UART, memaccess 0xff800528, 2026-07-12): holding each button gave a steady
++	 * low on LED=GPIO22, WPS=GPIO23, Reset=GPIO26, WiFi=GPIO30. Matches the stock UART
++	 * log; refutes the earlier "correction" to 23/26/28, which was wrong.
++	 * Stock actions: LED->/lib/led_switch, WPS->/lib/wifi/wps_button, Reset->factory_reset.
++	 */
+ 	gpio-keys-polled {
+ 		compatible = "gpio-keys-polled";
+ 		poll-interval = <100>;
+@@ -42,8 +50,42 @@
+ 			gpios = <&gpio0 30 GPIO_ACTIVE_LOW>;
+ 		};
+ 	};
++
++	/*
++	 * Bluetooth: Broadcom BCM20704 (U8) on the high speed UART, GPIO 10-13 =
++	 * CTS, RTS, RXD, TXD (as in boardparms.c of the TP-Link GPL source), SPI 34
++	 * (checked 2026-09-29). Its reset line is GPIO 8, high = run (stock's reset_bt
++	 * pulses it 1-0-1): hci_bcm holds it low while the port is closed and
++	 * powers the controller up on open, so it always starts at 115200 before
++	 * hci_bcm moves it to max-speed (2 Mbit/s is exact with the 50 MHz clock).
++	 * RTS must be deasserted during that power-up, or the controller starts in
++	 * autobaud mode and answers only its first command: the brcm,bcm20704a2
++	 * compatible (patch 752) makes hci_bcm do that (drive_rts_on_open).
++	 */
++	serial@ff858400 {
++		compatible = "brcm,bcm4908-hs-uart";
++		reg = <0x00 0xff858400 0x00 0x1e0>;
++		interrupts = <GIC_SPI 34 IRQ_TYPE_LEVEL_HIGH>;
++		clocks = <&periph_clk>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&pins_hs_uart>;
++
++		bluetooth {
++			compatible = "brcm,bcm20704a2";
++			shutdown-gpios = <&gpio0 8 GPIO_ACTIVE_HIGH>;
++			max-speed = <2000000>;
++		};
++	};
+ };
+ 
++/* MAC set at runtime from wlan_nvram via board.d/02_network (mac@106a0 was bogus) */
++
++/* Port power and over-current polarity as the BCA SDK sets them for a board
++ * that names no USB power GPIOs (CFE reports this one as 94908REF): both bits
++ * set (bcm_usb.c, bcm_usb_host_hw_init_4908). Without brcm,ipp the port power output was
++ * not inverted and nothing plugged into the USB ports was ever seen; setting
++ * IPP on the running router made a USB stick enumerate at once (2026-09-27).
++ */
+ &usb_phy {
+ 	brcm,ioc = <1>;
+ 	brcm,ipp = <1>;
+@@ -62,21 +104,164 @@
+ 	status = "okay";
+ };
+ 
++/* PCIe0/1: the two BCM43684 WiFi chips (5 GHz on pcie0, 2.4 GHz on pcie1).
++ * PERST# is the MISC pcie_reset controller, which pcie-brcmstb only uses under
++ * the name "perst" (mainline's bcm4908.dtsi calls it "pcie"), and each
++ * controller needs its PMB power domain - without it the first register access
++ * ends in an external abort. dma-ranges: inbound DMA over the first 1 GiB
++ * (patch 710 opens UBUS access for it). MSI arrives on the controller's own GIC
++ * line (SPI 59/60), but CPU_INTR1 bit 9 is still masked, so the WiFi driver
++ * polls (task #60). */
++&pcie0 {
++	power-domains = <&pmb BCM_PMB_PCIE0>;
++	resets = <&pcie_reset 0>;
++	reset-names = "perst";
++	dma-ranges = <0x42000000 0x0 0x00000000  0x0 0x00000000  0x0 0x40000000>;
++	/* Enable the brcm-pcie internal MSI controller. pcie-brcmstb only calls
++	 * brcm_pcie_enable_msi() when "msi-parent" points at the node itself; the
++	 * bcm4908 SoC dtsi omits msi-controller/msi-parent (mainline WiFi never
++	 * worked, so nobody hit it) -> the 43684 got pdev->irq=0 and brcmfmac's
++	 * request_irq failed. This wires up MSI so the WiFi IRQ is allocated.
++	 *
++	 * pcie-brcmstb reads the MSI at interrupt INDEX 1 (irq_of_parse_and_map(np,1))
++	 * and installs it as a *chained* handler (brcm_pcie_msi_isr demuxes the
++	 * controller's MSI status reg). The bcm4908 PCIe controller has a single GIC
++	 * line (SPI 59) which is that MSI source; index 0 ("pcie") is unused by the
++	 * driver. So we override the SoC's single-entry "interrupts" to add index 1
++	 * pointing at the same SPI 59 -> MSI maps, WiFi IRQ gets allocated. */
++	interrupts = <GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>,
++		     <GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>;
++	interrupt-names = "pcie", "msi";
++	msi-controller;
++	msi-parent = <&pcie0>;
++	status = "okay";
++};
++
++&pcie1 {
++	power-domains = <&pmb BCM_PMB_PCIE1>;
++	resets = <&pcie_reset 1>;
++	reset-names = "perst";
++	dma-ranges = <0x42000000 0x0 0x00000000  0x0 0x00000000  0x0 0x40000000>;
++	/* internal MSI controller (see &pcie0) — needed for the 43684 WiFi IRQ.
++	 * Same fix: add MSI at interrupt index 1 = the controller's single GIC line
++	 * (SPI 60 for pcie1) so brcm_pcie_enable_msi() can map/chain it. */
++	interrupts = <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>,
++		     <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>;
++	interrupt-names = "pcie", "msi";
++	msi-controller;
++	msi-parent = <&pcie1>;
++	status = "okay";
++};
++
++/* LAN1-4 + WAN on the SF2 switch inside the BCM4908 */
+ &ports {
+ 	port@0 {
+-		label = "lan4";
++		reg = <0>;
++		label = "lan1";
+ 	};
+ 
+ 	port@1 {
+-		label = "lan3";
++		reg = <1>;
++		label = "lan2";
+ 	};
+ 
+ 	port@2 {
+-		label = "lan2";
++		reg = <2>;
++		label = "lan3";
+ 	};
+ 
+ 	port@3 {
+-		label = "lan1";
++		reg = <3>;
++		label = "lan4";
++	};
++
++	/* Port 7 -> SERDES -> BCM54991E 2.5G WAN PHY (crossbar INT_P7 -> SERDES).
++	 * WAN-MODE build 2026-07-06 (WAN fix test): the crossbar muxes INT_P7 to EITHER
++	 * SERDES(WAN) OR RGMII(53134 cascade), NEVER both. This build routes it to the
++	 * 2.5G WAN so the `wan` netdev + PHY config_init (2nd-reset/GPIO8/phyrst) actually
++	 * run. lan5-8 are sacrificed for the WAN test (switch cascade = separate build). */
++	/* DUMB build (2026-07-11): port 7 = plain RGMII trunk to the BCM53134 used as a
++	 * DUMB switch (raw frames, one L2 domain). NOT a DSA-link — SF2 tags it "port7",
++	 * CPU sees all LAN5-8 as the single "sw" netdev. The 53134 is init'd out-of-DSA
++	 * by /etc/init.d/bcm53134 (mdio pseudo-PHY 0x1e). Per-port DSA is impossible here:
++	 * the brcm tag has no device field (Research 2026-07-11). */
++	/* WAN-MODE (2026-07-12, switched over to make room for WiFi): port 7 -> SERDES ->
++	 * 54991E 2.5G WAN. phy-mode "sgmii" = proven recipe f1e84ea0 (2026-07-10, 1G, OK);
++	 * patch 705 adds the 2500BASE-X advertisement, 704 parks INT_RUNNER->RGMII (TX fix).
++	 * LAN5-8 (53134) are sacrificed until the Runner lands (#47 = both at once + smart). */
++	port@7 {
++		reg = <7>;
++		phy-mode = "sgmii";
++		phy-handle = <&wan_phy>;
++		label = "wan";
++	};
++};
++
++/* Mark the internal SF2 as DSA tree 0 switch 0 (the BCM53134 is switch 1) so the
++ * DSA cascade (SF2 port 7 <-> 53134 IMP port 8) forms a single tree. */
++&{/soc/bus@80000/ethernet-switch@0} {
++	dsa,member = <0 0>;
++};
++
++/* Add WAN PHY to MDIO bus */
++&mdio {
++	/*
++	 * The off-chip BCM54991E 2.5G PHY hangs on the external MDC/MDIO pins
++	 * (GPIO48/49). They come up UNCLAIMED, so the PHY is unreachable (reads
++	 * 0xffff/0x0) while the on-chip GPHYs work. Mux GPIO48/49 to MDIO
++	 * (mux 0, per GPL bp_funcs.c 4908 BP_PINMUX_FNTYPE_xMII|11 VAL_0).
++	 */
++	pinctrl-names = "default";
++	pinctrl-0 = <&pins_mdio>;
++
++	/* BCM54991E "Blackfin" 2.5G WAN PHY (Clause-45) at MDIO 0x1d.
++	 * UART-CONFIRMED on the live stock (2026-07-02): `ethctl phy ext 0x1d 0x10002/3`
++	 * reads 0x3590:0x5099 = the working 54991E; `0x1e` reads 0x0140 = the BCM53134.
++	 * (Stock boardparms/DTB list init-addr 0x1e, but the runtime PHY is 0x1d — the
++	 * fw remaps it. So the correct runtime WAN address is 0x1d, which we use.)
++	 */
++	wan_phy: ethernet-phy@1d {
++		compatible = "ethernet-phy-id3590.5090";
++		reg = <0x1d>;
++		/*
++		 * enable-gpios = SoC GPIO0, ACTIVE-HIGH = the 54991E enable/power line.
++		 * BREAKTHROUGH (live UART, 2026-07-03): the 54991E reads 0xffff on MDIO
++		 * until GPIO0 is driven HIGH — stock fw holds it high (GPIO dir 0xff800500
++		 * bit0 = 1: stock 0x20000101 vs our 0x20000000), OpenWrt never did. Driving
++		 * GPIO0 high makes the PHY answer 0x3590:0x5099 instantly (even pre-serdes);
++		 * the fw upload then reports "CPU running". Driver holds it high at bring-up.
++		 * Narrowed live: GPIO0 REQUIRED, GPIO8 (also high on stock) is not.
++		 *
++		 * NO phyrst-gpios: the stock 94908 DTB has none; GPIO22 = SPI slave-select
++		 * on this board (94908REF), not a PHY reset.
++		 */
++		enable-gpios = <&gpio0 0 GPIO_ACTIVE_HIGH>;
++		/* No auxen-gpios: GPIO8, which stock also holds high, is the Bluetooth
++		 * controller's reset (serial@ff858400 above), not a WAN line; tested
++		 * 2026-07-06 as a possible copper enable, it made no difference. */
++		/* NO phyrst-gpios: GPIO22 is NOT a PHY reset, it is the LED button (an input) -
++		 * confirmed on hardware by a live press-test on stock 2026-07-12 (GPIO22 goes low
++		 * when the LED button is pressed; see gpio-keys-polled). The earlier "phyrst on
++		 * 22" was wrong - we were driving an input pin as an output - and was a long shot
++		 * anyway: WAN works without it. */
++	};
++
++	/* DUMB build: NO b53 DSA node for the BCM53134 — it is driven out-of-DSA by
++	 * /etc/init.d/bcm53134 via mdio pseudo-PHY 0x1e. SF2 port7 is a plain "sw" trunk.
++	 * (Per-port DSA cascade impossible: brcm tag lacks a device field. wan_phy@1d
++	 * stays orphaned/harmless so the MDC/MDIO pinmux is unchanged.) */
++};
++
++/*
++ * Define the pins_mdio pinmux node referenced by &mdio above. GPIO48=MDC,
++ * GPIO49=MDIO at mux function 0 (boardparms.c) — the "mdio" function (group "mdio_grp")
++ * added to drivers/pinctrl/bcm/pinctrl-bcm4908.c. pinctrl@560 has no label in
++ * bcm4908.dtsi, so reference it by full path.
++ */
++&{/bus@ff800000/pinctrl@560} {
++	pins_mdio: mdio-pins {
++		function = "mdio";
++		groups = "mdio_grp";
+ 	};
+ };
+ 
+@@ -89,6 +274,9 @@
+ 	nand-ecc-step-size = <512>;
+ 	nand-on-flash-bbt;
+ 
++	#address-cells = <1>;
++	#size-cells = <0>;
++
+ 	partitions {
+ 		compatible = "brcm,bcm4908-partitions";
+ 		#address-cells = <1>;
+@@ -109,5 +297,67 @@
+ 			compatible = "brcm,bcm4908-firmware";
+ 			reg = <0x3a00000 0x3900000>;
+ 		};
++
++		/* Persistent TP-Link data (UBI): default-mac, cal backup - DO NOT erase */
++		partition@7300000 {
++			label = "tp_data";
++			reg = <0x7300000 0x800000>;
++			read-only;
++		};
++
++		/* Broadcom WLAN calibration NVRAM (raw key=value) */
++		partition@7c20000 {
++			label = "wlan_nvram";
++			reg = <0x7c20000 0x20000>;
++			read-only;
++		};
++	};
++};
++
++/*
++ * HISTORICAL (2026-07-11), SUPERSEDED two blocks down - kept because it records why
++ * the i2c pins were in doubt. LED PIN TEST: a decisive dual-group scan for
++ * LP55231@0x32. Established by RE: the BCM4908 has NO software pad pull-ups (pad-ctrl
++ * carries only slew/drive/hyst; gpiopullup exists on the 47189, not the 4908), so the
++ * i2c pull-ups MUST be external and a bit-bang without external resistors floats.
++ * Stock talks over the hardware BSC, on pads that do have resistors. The LED pins were
++ * contradictory in our notes (stock UART said "LED=GPIO22", favouring grp_b), so this
++ * image scanned BOTH groups in one flash to settle where the chip sits:
++ *   - i2c0 (hardware brcmstb) on grp_a = GPIO18/19 -> bus "ff802100.i2c"
++ *   - i2c-gpio on grp_b = GPIO22/23 (phyrst+reset lifted for the test)
++ * Then: i2cdetect -l, then i2cdetect -y on both - whichever shows 0x32 has the pins.
++ */
++/*
++ * HISTORICAL (2026-07-11, task #45) - LP55231 LEDs parked: a software dead end,
++ * confirmed on hardware. The chip ACKs on NEITHER SoC i2c group (grp_a=GPIO18/19,
++ * grp_b=GPIO22/23), neither over the hardware BSC (brcmstb) nor bit-banged (i2c-gpio);
++ * driving GPIO22/23 high does not wake it. The BCM4908 has NO software pad pull-ups
++ * (pad-ctrl: slew/drive/hyst only; gpiopullup exists only on the 47189), so the i2c
++ * pull-ups must be external. The chip is most likely unpowered via an unknown EN-GPIO
++ * (or supply rail) set by CFE - stock lights the LEDs from userspace (ledcenter ->
++ * /dev/i2c-0), with no EN in the DTB or kernel.
++ * SUPERSEDED: the chip is at 0x10, not 0x32.
++ */
++/*
++ * AX6000 LEDs - SOLVED 2026-07-12. The RGB-LED driver is an i2c chip @0x10 on the
++ * hardware BSC (grp_a GPIO18/19), NOT LP55231@0x32 - the stock DTB misled us from the
++ * start. Protocol: one status byte -> 0x10 via ioctl I2C_RDWR (from RE of ledcenter:
++ * i2c_master_init + send_ledStatus2Slave). Driven from userspace: package led-ax6000
++ * (i2ctransfer -y 0 w1@0x10 <byte>) + luci-app-ledcenter. Enable the hardware BSC:
++ */
++&i2c0 {
++	status = "okay";
++};
++
++/*
++ * SoC temperature (PVTMON) - direct register access, bypassing the blocked PMC DQM
++ * (cmd 70 = INVALID). PMAPVTMONControl @ PROC_MON(0x80280000)+0x100; the soc node has
++ * ranges <0 0 0x80000000 0x281000>, so reg is soc-relative 0x280100. temp_value@0x2c
++ * is the auto-scanned PVTMON ADC code. Driver: kmod-bcm4908-pvtmon (hwmon, NO thermal zone).
++ */
++&{/soc} {
++	pvtmon@280100 {
++		compatible = "brcm,bcm4908-pvtmon";
++		reg = <0x280100 0x40>;
+ 	};
+ };

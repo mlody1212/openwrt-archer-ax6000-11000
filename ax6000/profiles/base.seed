@@ -1,0 +1,108 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# BASE profile: what the Archer AX6000 v1 port needs to run - device, firmware,
+# LuCI with the board pages, WiFi (full wpad: WPS, 802.11v, 802.11k), USB storage
+# for the logger (#107), mdio-tools (used by /etc/init.d/bcm53134 and
+# ax6000-ports), brcm-iovar (the 802.11k neighbor lists of ax6000-rrm, #131).
+#
+# Produced 2026-09-27 (task #76) by splitting config.seed - which was generated
+# with ./scripts/diffconfig.sh from the tree that builds the tested images - into
+# this file and dev.seed. Keep them generated: when the tree's selection changes,
+# run diffconfig.sh again and split the result the same way (dev.seed lists
+# which symbols are development-only), do not hand-edit selectively.
+#
+# apply.sh concatenates the chosen profiles into .config, then `make defconfig`
+# fills in the rest (dependencies such as libraries come in by themselves).
+CONFIG_TARGET_bcm4908=y
+CONFIG_TARGET_bcm4908_generic=y
+CONFIG_TARGET_bcm4908_generic_DEVICE_tplink_archer-ax6000-v1=y
+CONFIG_KERNEL_DETECT_HUNG_TASK=y
+CONFIG_KERNEL_HARDLOCKUP_DETECTOR=y
+CONFIG_KERNEL_SOFTLOCKUP_DETECTOR=y
+CONFIG_KERNEL_WQ_WATCHDOG=y
+CONFIG_PACKAGE_block-mount=y
+CONFIG_PACKAGE_brcm-iovar=y
+CONFIG_PACKAGE_cgi-io=y
+CONFIG_PACKAGE_ethtool=y
+CONFIG_PACKAGE_hostapd-common=y
+CONFIG_PACKAGE_hostapd-utils=y
+CONFIG_PACKAGE_iw=y
+CONFIG_PACKAGE_iwinfo=y
+CONFIG_PACKAGE_kmod-bcm4908-pvtmon=y
+CONFIG_PACKAGE_kmod-fs-exfat=y
+CONFIG_PACKAGE_kmod-fs-ext4=y
+CONFIG_PACKAGE_kmod-fs-vfat=y
+CONFIG_PACKAGE_kmod-hwmon-core=y
+CONFIG_PACKAGE_kmod-i2c-core=y
+CONFIG_PACKAGE_kmod-lib-crc16=y
+CONFIG_PACKAGE_kmod-lib-textsearch=y
+CONFIG_PACKAGE_kmod-libphy=y
+CONFIG_PACKAGE_kmod-mdio-netlink=y
+CONFIG_PACKAGE_kmod-nls-cp437=y
+CONFIG_PACKAGE_kmod-nls-iso8859-1=y
+CONFIG_PACKAGE_kmod-nls-utf8=y
+CONFIG_PACKAGE_kmod-sched-cake=y
+CONFIG_PACKAGE_kmod-sched-core=y
+CONFIG_PACKAGE_kmod-scsi-core=y
+CONFIG_PACKAGE_kmod-usb-storage=y
+CONFIG_PACKAGE_kmod-usb-storage-uas=y
+CONFIG_PACKAGE_led-ax6000=y
+CONFIG_PACKAGE_libatomic=y
+CONFIG_PACKAGE_libevdev=y
+CONFIG_PACKAGE_libiwinfo=y
+CONFIG_PACKAGE_libiwinfo-data=y
+CONFIG_PACKAGE_libkmod=y
+CONFIG_PACKAGE_liblucihttp=y
+CONFIG_PACKAGE_liblucihttp-ucode=y
+CONFIG_PACKAGE_libpthread=y
+CONFIG_PACKAGE_librt=y
+CONFIG_PACKAGE_libudev-zero=y
+CONFIG_PACKAGE_luci=y
+CONFIG_PACKAGE_luci-app-bcm53134=y
+CONFIG_PACKAGE_luci-app-buttons=y
+CONFIG_PACKAGE_luci-app-firewall=y
+CONFIG_PACKAGE_luci-app-guest=y
+CONFIG_PACKAGE_luci-app-ledcenter=y
+CONFIG_PACKAGE_luci-app-package-manager=y
+CONFIG_PACKAGE_luci-app-ports=y
+CONFIG_PACKAGE_ax6000-rejestrator=y
+CONFIG_PACKAGE_luci-app-rejestrator=y
+CONFIG_PACKAGE_luci-app-thermal=y
+CONFIG_PACKAGE_luci-base=y
+CONFIG_PACKAGE_luci-lib-uqr=y
+CONFIG_PACKAGE_luci-light=y
+CONFIG_PACKAGE_luci-mod-admin-full=y
+CONFIG_PACKAGE_luci-mod-network=y
+CONFIG_PACKAGE_luci-mod-status=y
+CONFIG_PACKAGE_luci-mod-system=y
+CONFIG_PACKAGE_luci-proto-ipv6=y
+CONFIG_PACKAGE_luci-proto-ppp=y
+CONFIG_PACKAGE_luci-theme-bootstrap=y
+CONFIG_PACKAGE_mdio-tools=y
+CONFIG_PACKAGE_rpcd=y
+CONFIG_PACKAGE_rpcd-mod-file=y
+CONFIG_PACKAGE_rpcd-mod-iwinfo=y
+CONFIG_PACKAGE_rpcd-mod-luci=y
+CONFIG_PACKAGE_rpcd-mod-rrdns=y
+CONFIG_PACKAGE_rpcd-mod-ucode=y
+CONFIG_PACKAGE_tc-tiny=y
+CONFIG_PACKAGE_ucode-mod-digest=y
+CONFIG_PACKAGE_ucode-mod-html=y
+CONFIG_PACKAGE_ucode-mod-log=y
+CONFIG_PACKAGE_ucode-mod-math=y
+CONFIG_PACKAGE_ucode-mod-nl80211=y
+CONFIG_PACKAGE_ucode-mod-rtnl=y
+CONFIG_PACKAGE_uhttpd=y
+CONFIG_PACKAGE_uhttpd-mod-ubus=y
+CONFIG_PACKAGE_wifi-scripts=y
+CONFIG_PACKAGE_wireless-regdb=y
+CONFIG_PACKAGE_wpad-mbedtls=y
+CONFIG_WPA_MBO_SUPPORT=y
+CONFIG_WPA_MSG_MIN_PRIORITY=3
+# OpenWrt since mid-2026: libudev-zero/usbutils (and every package using input devices) need this feature gate;
+# unknown to older trees, which just ignore it.
+CONFIG_PACKAGE_input-support=y
+# our own feed is not on downloads.openwrt.org: keep it out of /etc/apk/repositories.d/distfeeds.list
+# CONFIG_FEED_ax6000 is not set
+CONFIG_PACKAGE_luci-app-wifiband=y

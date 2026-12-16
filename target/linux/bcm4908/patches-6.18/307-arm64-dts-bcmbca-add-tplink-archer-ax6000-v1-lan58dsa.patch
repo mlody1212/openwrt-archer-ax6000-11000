@@ -1,0 +1,107 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sat, 03 Oct 2026 16:40:00 +0200
+Subject: [PATCH] arm64: dts: bcmbca: add TP-Link Archer AX6000 v1 LAN 5-8 DSA build
+
+A third device tree for the board: sockets 5-8 as the DSA user ports
+lan5..lan8 of the BCM53134S, which sits in a DSA tree of its own behind SF2
+port 7 ("extsw"). Needs the b53 patch that allows stacked Broadcom tags.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+
+--- a/arch/arm64/boot/dts/broadcom/bcmbca/Makefile
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/Makefile
+@@ -4,6 +4,7 @@ dtb-$(CONFIG_ARCH_BCMBCA) += \
+ 				bcm4906-tplink-archer-c2300-v1.dtb \
+ 				bcm4906-zyxel-ex3510b.dtb \
+ 				bcm4908-tplink-archer-ax6000-v1-lan58.dtb \
++				bcm4908-tplink-archer-ax6000-v1-lan58dsa.dtb \
+ 				bcm4908-asus-gt-ac5300.dtb \
+ 				bcm4908-netgear-raxe500.dtb \
+ 				bcm4908-tplink-archer-ax6000-v1.dtb \
+--- /dev/null
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-tplink-archer-ax6000-v1-lan58dsa.dts
+@@ -0,0 +1,83 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
++/*
++ * TP-Link Archer AX6000 v1, LAN 5-8 DSA build (task #48): sockets 5-8 as the
++ * netdevs lan5..lan8 instead of the one "sw" trunk of the LAN 5-8 build.
++ *
++ * Two DSA trees, not one tree with "link" ports (tried in July 2026: the
++ * Broadcom tag carries no switch index, so that cannot work). The SF2 is tree 0
++ * and its port 7 a plain user port "extsw" without the Broadcom header; the
++ * BCM53134S is tree 1 and its CPU port 8 uses "extsw" as the conduit, so each
++ * tree strips its own tag (net/dsa supports stacking, as in mainline
++ * bcm47094-linksys-panamera.dts). b53 refuses Broadcom tags under a Broadcom
++ * tagged switch unless "brcm,stacked-brcm-tags" is set (patch 759).
++ *
++ * The labels lan5..lan8 follow the chip ports, so they count backwards against
++ * the case like lan1..lan4 (lan5 = socket 8). No reset-gpios: driving GPIO 29
++ * upset the ports in July. /etc/init.d/bcm53134 and ax6000-ports keep off the
++ * chip in this build, because b53 caches the pseudo-PHY page.
++ */
++
++#include "bcm4908-tplink-archer-ax6000-v1.dts"
++
++/ {
++	model = "TP-Link Archer AX6000 v1 (LAN 5-8 DSA)";
++};
++
++&ports {
++	sf2_port7: port@7 {
++		phy-mode = "rgmii-txid";
++		/delete-property/ phy-handle;
++		label = "extsw";
++
++		fixed-link {
++			speed = <1000>;
++			full-duplex;
++		};
++	};
++};
++
++&mdio {
++	switch@1e {
++		compatible = "brcm,bcm53134";
++		reg = <0x1e>;
++		/* tree 1: the SF2 is tree 0 (dsa,member <0 0>) */
++		dsa,member = <1 0>;
++		brcm,stacked-brcm-tags;
++
++		ethernet-ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			port@0 {
++				reg = <0>;
++				label = "lan5";
++			};
++
++			port@1 {
++				reg = <1>;
++				label = "lan6";
++			};
++
++			port@2 {
++				reg = <2>;
++				label = "lan7";
++			};
++
++			port@3 {
++				reg = <3>;
++				label = "lan8";
++			};
++
++			port@8 {
++				reg = <8>;
++				ethernet = <&sf2_port7>;
++				phy-mode = "rgmii-txid";
++
++				fixed-link {
++					speed = <1000>;
++					full-duplex;
++				};
++			};
++		};
++	};
++};

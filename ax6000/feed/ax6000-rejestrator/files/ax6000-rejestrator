@@ -1,0 +1,814 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# ax6000-rejestrator — long-run logger for soak tests (task #107).
+#
+# Writes one directory per day onto a USB stick (or /tmp when none is mounted) -
+# per session (sesja-NNNN) while the clock is not set by NTP, see "sessions":
+#   system.log       everything logread shows (kernel + daemons), as it happens
+#   zdarzenia.log    only what should not happen: kernel errors, WiFi failures,
+#                    disconnects, restarts, lag (ping), heat, low memory
+#   stat.csv         every INTERVAL s: per-CPU load, memory, temperatures, traffic,
+#                    switch drops, WiFi clients, conntrack
+#   load.csv         every INTERVAL s: load average, CPU, interrupts, memory, traffic per
+#                    direction (WAN, LAN, each radio), drops, connection counts, per radio
+#                    clients/weak clients/weakest signal/channel - numbers only
+#   ping.csv         every PING_INTERVAL s: RTT/loss to the gateway and the internet
+#   wifi.csv         every 60 s: per client signal, rates, retries, failures
+#   migawki.log      what the CPUs were doing when a lag started
+#   temperatury.txt  now / hottest in the last hour / hottest in 24 h, per sensor
+#   podsumowanie.txt daily summary (after midnight and on "ax6000-rejestrator podsumuj")
+#   pstore-przed-sNNNN/  what a pstore backend kept from the boot before session NNNN
+#                    (none on this board so far: RAM does not survive a reset, see pstore)
+# A session that ended without its STOP record = the router went down uncleanly:
+# the next one logs NIECZYSTY with the last sign of life of that session.
+# Every problem in zdarzenia.log and the last sign of life carry the load of that
+# moment ("|| load: ..."), and the summary sets each problem against the load in
+# the 5 minutes before it. With anonymize on (default) no MAC or IP address is
+# written: a MAC becomes a per-boot alias (dev-1a2b), an address "IPv4"/"IPv6".
+#
+# usage: ax6000-rejestrator [run|podsumuj [dir]|status]
+
+. /lib/functions.sh
+
+config_load ax6000-rejestrator
+config_get INTERVAL main interval 10
+config_get PING_INTERVAL main ping_interval 5
+config_get RTT_ALARM main rtt_alarm_ms 100
+config_get TEMP_ALARM main temp_alarm_c 85
+config_get MIN_FREE_MB main min_free_mb 1024
+config_get RAM_MAX_KB main ram_max_kb 4096
+config_get TARGETS main ping_targets "gateway 1.1.1.1"
+config_get DIRNAME main dirname ax6000-logi
+config_get_bool ANON main anonymize 1
+config_get WEAK_DBM main weak_dbm -75
+
+RAMDIR=/tmp/$DIRNAME
+STATE=/tmp/ax6000-rejestrator
+mkdir -p "$STATE"
+
+# ---------- privacy ------------------------------------------------------------
+# A MAC becomes an alias that stays the same for that device until the router
+# restarts (from a random salt that lives only in RAM); an IPv4/IPv6 address
+# becomes "IPv4"/"IPv6" (an IPv4-like version number after "version" stays); a
+# clock time stays. Used by every awk that writes device addresses.
+ALIAS_AWK='
+function alias(mac,   h, i, c) {
+	mac = tolower(mac); h = SALT % 2147483647
+	for (i = 1; i <= length(mac); i++) {
+		c = index("0123456789abcdef", substr(mac, i, 1))
+		if (c) h = (h * 33 + c) % 2147483647
+	}
+	return sprintf("dev-%04x", h % 65536)
+}
+function anon(s,   out, tok, pre, n) {
+	out = ""
+	while (match(s, /([0-9A-Fa-f][0-9A-Fa-f]:){5}[0-9A-Fa-f][0-9A-Fa-f]/)) {
+		out = out substr(s, 1, RSTART - 1) alias(substr(s, RSTART, RLENGTH))
+		s = substr(s, RSTART + RLENGTH)
+	}
+	s = out s; out = ""
+	while (match(s, /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/)) {
+		tok = substr(s, RSTART, RLENGTH)
+		pre = (RSTART > 8) ? substr(s, RSTART - 8, 8) : substr(s, 1, RSTART - 1)
+		out = out substr(s, 1, RSTART - 1) ((tolower(pre) ~ /version $/) ? tok : "IPv4")
+		s = substr(s, RSTART + RLENGTH)
+	}
+	s = out s; out = ""
+	while (match(s, /[0-9A-Fa-f]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:]*/)) {
+		tok = substr(s, RSTART, RLENGTH); n = gsub(/:/, ":", tok)
+		out = out substr(s, 1, RSTART - 1) ((tok ~ /::/ || (n >= 3 && tok ~ /[A-Fa-f]/)) ? "IPv6" : tok)
+		s = substr(s, RSTART + RLENGTH)
+	}
+	return out s
+}
+'
+salt() {	# a random number for the aliases, kept in RAM for this boot only
+	[ -s "$STATE/salt" ] || hexdump -n 4 -e '1/4 "%u"' /dev/urandom > "$STATE/salt" 2>/dev/null
+	cat "$STATE/salt" 2>/dev/null || echo 1
+}
+
+# A new file starts with its header; a file written by an older version (other
+# header) is put aside as <name>-<time>-old.csv, so no file mixes two formats.
+csv_header() {	# <file> <header>
+	local first=""
+	[ -s "$1" ] && read -r first < "$1"
+	[ "$first" = "$2" ] && return 0
+	[ -s "$1" ] && mv "$1" "${1%.csv}-$(date +%H%M%S)-old.csv"
+	echo "$2" > "$1"
+}
+
+# ---------- where to write -------------------------------------------------
+usb_root() {	# a mounted, writable USB/SD filesystem with enough free space
+	local m
+	for m in $(awk '$1 ~ "^/dev/(sd|mmcblk)" {print $2}' /proc/mounts); do
+		[ -w "$m" ] || continue
+		[ "$(df -m "$m" 2>/dev/null | awk 'NR == 2 {print $4}')" -ge "$MIN_FREE_MB" ] 2>/dev/null || continue
+		echo "$m/$DIRNAME"
+		return 0
+	done
+	return 1
+}
+
+# ---------- sessions ----------------------------------------------------------
+# Every run is a session with a number kept on the stick. The router has no RTC:
+# OpenWrt starts the clock at the newest file date in /etc, so before ntpd has
+# set it every boot says the same date and runs of different days land in one
+# directory, their times overlapping. Until the NTP hotplug handler
+# (/etc/hotplug.d/ntp/90-ax6000-rejestrator) has touched $STATE/czas-ok, a
+# session writes to sesja-NNNN/, afterwards to the day directory.
+#   sesja.stan   number, start, clean end (czysto=1 after the STOP record)
+#   sesja.zycie  last sign of life, rewritten every INTERVAL s: time, uptime, directory
+session_dir() { printf 'sesja-%04d' "$(cat "$STATE/sesja" 2>/dev/null || echo 0)"; }
+
+# The current directory is computed here (every INTERVAL s) and read by the
+# other loops from $STATE/dir, so no loop forks df/awk per log line.
+refresh_dir() {
+	local root d
+	root="$(usb_root)" || root="$RAMDIR"
+	if [ -e "$STATE/czas-ok" ]; then
+		d="$root/$(date +%Y-%m-%d)"
+	else
+		d="$root/$(session_dir)"
+	fi
+	mkdir -p "$d" && echo "$d" > "$STATE/dir.tmp" && mv "$STATE/dir.tmp" "$STATE/dir"
+}
+DIR=
+cur_dir() { read -r DIR < "$STATE/dir"; }
+
+now() { date '+%Y-%m-%d %H:%M:%S'; }
+upt() { cut -d' ' -f1 /proc/uptime; }
+# whole seconds since boot: for durations, as the clock jumps when ntpd sets it after boot
+upt_s() { cut -d. -f1 /proc/uptime; }
+
+# stdin -> stdout with every MAC and IP address hidden when anonymize is on
+anon_filter() {
+	if [ "$ANON" = 1 ]; then
+		awk -v SALT="$(salt)" "$ALIAS_AWK"'{ print anon($0) }'
+	else
+		cat
+	fi
+}
+
+event() {	# <category> <text>; a problem carries the load of that moment (load_sample)
+	local ld=""
+	cur_dir
+	case "$1" in
+	START|STOP|KLIENT) ;;
+	*) [ -s "$STATE/load-now" ] && ld=" || load: $(cat "$STATE/load-now")" ;;
+	esac
+	echo "$(now) up=$(upt) [$1] $2$ld" >> "$DIR/zdarzenia.log"
+}
+
+# ---------- the log stream: system.log + categorised events in one awk --------
+# category|extended regex (matched case-insensitively); the first match wins.
+# DFS: only radar and failures - the steps of a zero-wait DFS start (background CAC,
+# the move to 160 MHz, "dfs=0" in hostapd's channel switch lines) are normal.
+# KLIENT: connects and disconnects, plus a reason when hostapd gives one; the bare
+# "disassociated"/"deauthenticated" lines only repeat AP-STA-DISCONNECTED.
+PATTERNS='JADRO|[^a-z]oops|[^a-z]bug:|warning: cpu|kernel panic|call trace|internal error|soft lockup|hard lockup|rcu_sched|out of memory|oom-kill|segfault|unable to handle
+SIEC|tx timeout|netdev watchdog|bcm4908_enet.*(error|fail)|link is down|link is up
+WIFI|no pktid|flowring creation failed|brcmf_.*(error|fail|timeout|trap|halt)|firmware (trap|crash|halt)|hwa-rxpost stop|ap-disabled|interface state [a-z_]*->disabled|radar[^_]|radar$|dfs: .*(fail|no cac|next try|dfs_ap_move)|dfs: firmware event [0-9]+, status [1-9]|dfs-cac-aborted
+KLIENT|ap-sta-connected|ap-sta-disconnected|(deauthenticated|disassociated) due to
+USB|usb [0-9-]*: (usb disconnect|reset)|blk_update_request: .*error|buffer i/o error|ext4-fs error|exfat.*error|fat-fs.*error|remounting filesystem read-only|not properly unmounted|check_filesystem
+USLUGA|respawn|crashed|procd:.*(crash|died)'
+# known, harmless lines of every boot/AP start: they stay in system.log only.
+# "Flowring creation failed, code 1": a frame for a client that is not on that radio
+# (it has just left, or the bridge floods a frame for an address it has forgotten to
+# every port, so both radios answer it); the firmware has no such station and the
+# frame is dropped - 2026-10-03 about 150 a day, most of them in pairs. The summary
+# counts them from system.log.
+IGNORE='non-fatal|; continuing|\\(0 byte file\\)|txcapload_status failed|hwa-rxpost stop|netifd: radio[0-9] \\([0-9]+\\): command failed|wifi-scripts: bug: phy is undefined|ubi7 warning|setting mtu to 1504 to include dsa overhead|flowring creation failed, code 1$'
+# a port coming up during the first BOOT_GRACE seconds is the normal boot, not an event
+BOOT_GRACE=120
+
+classify() {	# stdin: log lines -> system.log + zdarzenia.log
+	awk -v pats="$PATTERNS" -v ign="$IGNORE" -v grace="$BOOT_GRACE" -v sf="$STATE/dir" \
+		-v lf="$STATE/load-now" -v ANON="$ANON" -v SALT="$(salt)" "$ALIAS_AWK"'
+		BEGIN {
+			n = split(pats, P, "\n")
+			for (i = 1; i <= n; i++) { k = index(P[i], "|"); C[i] = substr(P[i], 1, k - 1); R[i] = substr(P[i], k + 1) }
+		}
+		{
+			line = $0
+			if (ANON) {
+				line = anon(line)
+				# a DHCP line names the device after its address: keep only the alias
+				if (line ~ /dnsmasq-dhcp/ && match(line, /dev-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]/))
+					line = substr(line, 1, RSTART + RLENGTH - 1)
+			}
+			getline d < sf; close(sf)
+			if (d != cur) { if (cur != "") { close(cur "/system.log"); close(cur "/zdarzenia.log") } cur = d }
+			print line >> (cur "/system.log"); fflush(cur "/system.log")
+			l = tolower(line)
+			if (l ~ ign) next
+			# hostapd takes a radio down on purpose when netifd sets it up again (every
+			# boot, every wifi reload): its AP-DISABLED right after that is no fault
+			if (l ~ /hostapd: remove interface .phy[0-9]+./ && match(l, /phy[0-9]+/)) {
+				getline u < "/proc/uptime"; close("/proc/uptime"); split(u, U, " ")
+				RM[substr(l, RSTART, RLENGTH)] = U[1]
+			}
+			for (i = 1; i <= n; i++) if (C[i] != "" && l ~ R[i]) {
+				getline u < "/proc/uptime"; close("/proc/uptime"); split(u, U, " ")
+				if (C[i] == "SIEC" && l ~ /link is up/ && U[1] + 0 < grace + 0) break
+				if (C[i] == "WIFI" && l ~ /disabled/ && match(l, /phy[0-9]+-/) && (substr(l, RSTART, RLENGTH - 1) in RM) &&
+				    U[1] - RM[substr(l, RSTART, RLENGTH - 1)] < 10) break
+				# a problem carries the load of that moment (written by load_sample)
+				ld = ""
+				if (C[i] != "KLIENT" && (getline ld < lf) > 0 && ld != "") ld = " || load: " ld
+				else ld = ""
+				close(lf)
+				print strftime("%Y-%m-%d %H:%M:%S") " up=" U[1] " [" C[i] "] " line ld >> (cur "/zdarzenia.log")
+				fflush(cur "/zdarzenia.log")
+				break
+			}
+		}'
+}
+
+log_stream() {
+	# logread -f only follows new lines: the messages from before the logger started
+	# (the boot) go through once per boot, so a respawn does not write them twice
+	if [ ! -e "$STATE/log-replayed" ]; then
+		touch "$STATE/log-replayed"
+		logread 2>/dev/null | classify
+	fi
+	# logread -f runs on its own with its PID on record, feeding classify through a
+	# FIFO: in a plain pipeline it sometimes outlived a stop (reparented to init),
+	# kept its pipe open, and the old classify went on writing next to the new one
+	while :; do
+		rm -f "$STATE/log.fifo"
+		mkfifo "$STATE/log.fifo" || { sleep 2; continue; }
+		logread -f > "$STATE/log.fifo" 2>/dev/null &
+		echo $! > "$STATE/logread.pid"
+		classify < "$STATE/log.fifo"
+		kill "$(cat "$STATE/logread.pid" 2>/dev/null)" 2>/dev/null
+		sleep 2
+	done
+}
+
+# ---------- samples ---------------------------------------------------------
+read_cpu() { grep '^cpu[0-9]' /proc/stat; }
+
+cpu_pct() {	# <old> <new> -> "busy(softirq)" per CPU, e.g. 34(12)/5(0)/...
+	awk -v a="$1" -v b="$2" 'BEGIN {
+		n = split(a, A, "\n"); split(b, B, "\n"); out = ""
+		for (i = 1; i <= n; i++) {
+			split(A[i], x, " "); split(B[i], y, " ")
+			tot = 0; for (k = 2; k <= 11; k++) tot += y[k] - x[k]
+			if (tot <= 0) tot = 1
+			idle = (y[5] - x[5]) + (y[6] - x[6]); si = y[8] - x[8]
+			out = out (i > 1 ? "/" : "") int(100 * (tot - idle) / tot) "(" int(100 * si / tot) ")"
+		}
+		print out }'
+}
+
+deg() {	# a sysfs temperature (millidegrees or degrees) -> whole degrees C
+	local v
+	v="$(cat "$1" 2>/dev/null)"
+	[ -n "$v" ] || return 0
+	[ "$v" -gt 1000 ] 2>/dev/null && v=$(( v / 1000 ))
+	# a sensor that is not ready yet (the WAN PHY 30 s after boot said 450)
+	[ "$v" -ge -40 ] 2>/dev/null && [ "$v" -le 150 ] || return 0
+	echo "$v"
+}
+
+temps() {	# SoC;WiFi 5 GHz;WiFi 2.4 GHz in degrees C
+	local soc="" f
+	for f in /sys/class/hwmon/hwmon*/temp1_input; do
+		[ -r "$f" ] && { soc="$(deg "$f")"; break; }
+	done
+	echo "${soc};$(deg /sys/class/ieee80211/phy0/device/wifi_temp);$(deg /sys/class/ieee80211/phy1/device/wifi_temp)"
+}
+
+wan_temp() {	# WAN PHY (BCM54991E) die temperature in degrees C (wan_temp of patch 743)
+	local f
+	for f in /sys/bus/mdio_bus/devices/*/wan_temp; do
+		[ -r "$f" ] && { deg "$f"; return 0; }
+	done
+}
+
+nstat() { cat "/sys/class/net/$1/statistics/$2" 2>/dev/null || echo 0; }
+swdrop() { ethtool -S "$1" 2>/dev/null | sed -n "s/^ *$2: //p" | head -n1; }
+stations() { iw dev "$1" station dump 2>/dev/null | grep -c '^Station'; }
+mem_mb() { echo $(( $(awk '/MemAvailable/ {print $2}' /proc/meminfo) / 1024 )); }
+
+# Hottest temperature of each sensor over the last hour and the last 24 hours (with
+# the time it happened), rewritten every sample to $STATE/temperatury and the day's
+# temperatury.txt. The 24 h buffer lives in RAM; a copy goes to the stick every
+# 10 minutes (temps-24h.csv next to the day directories) so a reboot keeps it.
+TBUF=$STATE/temps-24h.csv
+temp_track() {	# <soc;wifi5;wifi24;wan_phy> <sample number>
+	local ts
+	ts="$(date +%s)"
+	echo "$ts;$1" >> "$TBUF"
+	awk -F';' -v now="$ts" -v out="$TBUF.new" -v rep="$STATE/temperatury" '
+		function when(t) { return (t == "" ? "-" : strftime("%d.%m %H:%M:%S", t)) }
+		$1 >= now - 86400 {
+			print > out
+			for (i = 2; i <= 5; i++) if ($i != "") {
+				if (m24t[i] == "" || $i + 0 >= m24[i] + 0) { m24[i] = $i; m24t[i] = $1 }
+				if ($1 >= now - 3600 && (m1t[i] == "" || $i + 0 >= m1[i] + 0)) { m1[i] = $i; m1t[i] = $1 }
+				cur[i] = $i
+			}
+		}
+		END {
+			n[2] = "SoC"; n[3] = "WiFi 5 GHz"; n[4] = "WiFi 2,4 GHz"; n[5] = "PHY WAN"
+			printf "Temperatures °C, as of %s\n", strftime("%Y-%m-%d %H:%M:%S", now) > rep
+			printf "%-13s %5s   %-24s %-24s\n", "sensor", "now", "max 1 h (when)", "max 24 h (when)" > rep
+			for (i = 2; i <= 5; i++)
+				printf "%-13s %5s   %-24s %-24s\n", n[i], cur[i], m1[i] " (" when(m1t[i]) ")", m24[i] " (" when(m24t[i]) ")" > rep
+		}' "$TBUF"
+	mv "$TBUF.new" "$TBUF"
+	cp "$STATE/temperatury" "$DIR/temperatury.txt"
+	# persist the buffer every 60 samples (10 min at the default interval)
+	[ $(( $2 % 60 )) -eq 0 ] && cp "$TBUF" "$(dirname "$DIR")/temps-24h.csv" 2>/dev/null
+}
+
+# ---------- load: what the router was doing, numbers only (load.csv) ------------
+# One row every INTERVAL s: load average, CPU busy/softirq, context switches and
+# interrupts per second, free memory, traffic per direction on the WAN, the LAN
+# bridge and each radio (rx = into the router), drops and errors summed over all
+# interfaces, connections (tcp/udp/other/established, unreplied, new per second,
+# dropped by conntrack) and per radio its clients, weak clients, weakest signal and
+# channel. No address of any kind. The same numbers in one line go to
+# $STATE/load-now: every problem in zdarzenia.log and the last sign of life carry it.
+#
+# New connections: the kernel no longer counts them ("insert" in
+# /proc/net/stat/nf_conntrack is only bumped for entries made over ctnetlink or BPF,
+# so it stayed 0), so they are the entries of /proc/net/nf_conntrack that were not
+# there one sample before - a connection that came and went within one INTERVAL is
+# missed. The previous sample's entries (with addresses) stay in RAM ($STATE), never
+# on the stick; above CT_DIFF_MAX entries the column stays empty to spare the CPU.
+CT_DIFF_MAX=30000
+phys_bands() {	# "phy0:5g phy1:2g ..." - the band from the frequencies each radio offers
+	local p out=""
+	for p in $(ls /sys/class/ieee80211 2>/dev/null); do
+		if iw phy "$p" info 2>/dev/null | grep -q '\* 24[0-9][0-9]'; then out="$out $p:2g"; else out="$out $p:5g"; fi
+	done
+	echo $out
+}
+
+load_header() {	# <phys>
+	local h p
+	h="time;uptime_s;load1;load5;load15;procs_running;procs_total;cpu_busy_pct;cpu_softirq_pct;ctxt_per_s;irq_per_s;mem_avail_MB"
+	h="$h;wan_rx_Mbps;wan_tx_Mbps;wan_rx_pps;wan_tx_pps;lan_rx_Mbps;lan_tx_Mbps;drops;errors"
+	h="$h;conntrack;conntrack_max;ct_tcp;ct_udp;ct_other;ct_established;ct_unreplied;ct_new_per_s;ct_dropped"
+	for p in $1; do
+		p="${p%%:*}_${p#*:}"
+		h="$h;${p}_rx_Mbps;${p}_tx_Mbps;${p}_clients;${p}_weak;${p}_min_dBm;${p}_channel"
+	done
+	# what a slow fall of mem_avail_MB is made of: process memory and kernel memory that
+	# cannot be reclaimed (2026-10-17: -34 MB in 12 days on the main router)
+	echo "$h;anon_MB;slab_unreclaim_MB"
+}
+
+load_sample() {	# <phys> [csv]: $STATE/load-now and, with csv, one row of it
+	awk -v phys="$1" -v ifs="$(ls /sys/class/net 2>/dev/null | tr '\n' ' ')" -v pf="$STATE/load.prev" \
+		-v cf="$STATE/load.prev.ct" -v ctmaxdiff="$CT_DIFF_MAX" \
+		-v nf="$STATE/load-now" -v csv="$2" -v t="$(now)" -v weak="$WEAK_DBM" '
+	function rd(path,   v) { v = ""; getline v < path; close(path); return v }
+	function st(i, n) { return rd("/sys/class/net/" i "/statistics/" n) + 0 }
+	function hex(s,   i, v) { v = 0; s = tolower(s); for (i = 1; i <= length(s); i++) v = v * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1; return v }
+	function dl(k,   v) { if (!(k in P)) return 0; v = C[k] - P[k]; return (v < 0) ? 0 : v }
+	function mb(k) { return sprintf("%.1f", dl(k) * 8 / dt / 1000000) }
+	function ps(k) { return sprintf("%.0f", dl(k) / dt) }
+	BEGIN {
+		while ((getline l < pf) > 0) { k = index(l, "="); P[substr(l, 1, k - 1)] = substr(l, k + 1) }
+		close(pf)
+		split(rd("/proc/uptime"), u, " "); C["up"] = u[1]
+		while ((getline l < "/proc/stat") > 0) {
+			split(l, f, " ")
+			if (f[1] == "cpu") { s = 0; for (i = 2; i <= 11; i++) s += f[i]; C["cpu_t"] = s; C["cpu_i"] = f[5] + f[6]; C["cpu_s"] = f[8] }
+			else if (f[1] == "ctxt") C["ctxt"] = f[2]
+			else if (f[1] == "intr") C["intr"] = f[2]
+		}
+		close("/proc/stat")
+		split(rd("/proc/loadavg"), la, " "); split(la[4], pr, "/")
+		while ((getline l < "/proc/meminfo") > 0) {
+			split(l, f, " ")
+			if (f[1] == "MemAvailable:") mem = int(f[2] / 1024)
+			else if (f[1] == "AnonPages:") anon = int(f[2] / 1024)
+			else if (f[1] == "SUnreclaim:") sunr = int(f[2] / 1024)
+		}
+		close("/proc/meminfo")
+		n = split(ifs, IF, " ")
+		for (k = 1; k <= n; k++) {
+			i = IF[k]
+			if (i == "lo") continue
+			if (i == "wan") { C["wrb"] = st(i, "rx_bytes"); C["wtb"] = st(i, "tx_bytes"); C["wrp"] = st(i, "rx_packets"); C["wtp"] = st(i, "tx_packets") }
+			else if (i == "br-lan") { C["lrb"] = st(i, "rx_bytes"); C["ltb"] = st(i, "tx_bytes") }
+			else if (i ~ /^phy[0-9]+-ap[0-9]+$/) { ph = substr(i, 1, index(i, "-") - 1); C[ph "rb"] += st(i, "rx_bytes"); C[ph "tb"] += st(i, "tx_bytes"); AP[++na] = i }
+			C["drop"] += st(i, "rx_dropped") + st(i, "tx_dropped"); C["err"] += st(i, "rx_errors") + st(i, "tx_errors")
+		}
+		ct = rd("/proc/sys/net/netfilter/nf_conntrack_count") + 0; ctmax = rd("/proc/sys/net/netfilter/nf_conntrack_max") + 0
+		diff = (ct <= ctmaxdiff + 0)
+		while ((getline l < "/proc/net/nf_conntrack") > 0) {
+			split(l, f, " ")
+			if (f[3] == "tcp") tcp++; else if (f[3] == "udp") udp++; else oth++
+			if (l ~ / ESTABLISHED /) est++
+			if (l ~ /\[UNREPLIED\]/) unr++
+			if (diff) {	# the original direction of the connection: from the first src= to the
+					# second, without [UNREPLIED], which goes away with the first reply
+				k = substr(l, index(l, "src=")); i = index(substr(k, 5), "src=")
+				if (i) k = substr(k, 1, i + 3)
+				sub(/\[UNREPLIED\] /, "", k)
+				NOW[f[3] " " k] = 1
+			}
+		}
+		close("/proc/net/nf_conntrack")
+		# the file starts with "#", so an empty table one sample before still counts
+		ctnew = ""
+		if (diff) {
+			had = 0
+			while ((getline l < cf) > 0) { OLD[l] = 1; had = 1 }
+			close(cf)
+			if (had) { ctnew = 0; for (k in NOW) if (!(k in OLD)) ctnew++ }
+			print "#" > cf
+			for (k in NOW) print k > cf
+		}
+		else
+			printf "" > cf	# too many to compare: the next sample below the limit starts afresh
+		close(cf)
+		h = 0
+		while ((getline l < "/proc/net/stat/nf_conntrack") > 0) {
+			m = split(l, f, " ")
+			if (!h) { for (i = 1; i <= m; i++) H[f[i]] = i; h = 1; continue }
+			C["ctins"] += hex(f[H["insert"]]); C["ctdrop"] += hex(f[H["drop"]]) + hex(f[H["early_drop"]]) + hex(f[H["insert_failed"]])
+		}
+		close("/proc/net/stat/nf_conntrack")
+		for (k = 1; k <= na; k++) {
+			ph = substr(AP[k], 1, index(AP[k], "-") - 1)
+			cmd = "iw dev " AP[k] " station dump 2>/dev/null"
+			while ((cmd | getline l) > 0) {
+				if (l ~ /^Station/) cl[ph]++
+				else if (l ~ /^[ \t]*signal:/) { split(l, f, " "); v = f[2] + 0; if (v < weak + 0) wk[ph]++; if (!(ph in mn) || v < mn[ph]) mn[ph] = v }
+			}
+			close(cmd)
+			if (!(ph in ch)) {
+				cmd = "iw dev " AP[k] " info 2>/dev/null"
+				while ((cmd | getline l) > 0) if (l ~ /channel/) {
+					split(l, f, " "); ch[ph] = f[2]
+					if (match(l, /width: [0-9]+/)) ch[ph] = ch[ph] "/" substr(l, RSTART + 7, RLENGTH - 7)
+				}
+				close(cmd)
+			}
+		}
+		# the counters for the next sample
+		for (k in C) print k "=" C[k] > pf
+		close(pf)
+		if (!("up" in P)) exit		# first sample after a (re)start: nothing to compare with yet
+		dt = C["up"] - P["up"]; if (dt <= 0) dt = 1
+		tot = dl("cpu_t"); if (tot <= 0) tot = 1
+		busy = sprintf("%.0f", 100 * (tot - dl("cpu_i")) / tot); si = sprintf("%.0f", 100 * dl("cpu_s") / tot)
+		row = t ";" C["up"] ";" la[1] ";" la[2] ";" la[3] ";" pr[1] ";" pr[2] ";" busy ";" si ";" ps("ctxt") ";" ps("intr") ";" mem
+		row = row ";" mb("wrb") ";" mb("wtb") ";" ps("wrp") ";" ps("wtp") ";" mb("lrb") ";" mb("ltb") ";" dl("drop") ";" dl("err")
+		ctnps = (ctnew == "") ? "" : sprintf("%.1f", ctnew / dt)
+		row = row ";" ct ";" ctmax ";" tcp + 0 ";" udp + 0 ";" oth + 0 ";" est + 0 ";" unr + 0 ";" ctnps ";" dl("ctdrop")
+		now = "cpu " busy "% (softirq " si "%), load " la[1] ", free " mem " MB | WAN rx " mb("wrb") " tx " mb("wtb") " Mb/s | LAN rx " mb("lrb") " tx " mb("ltb") " Mb/s"
+		np = split(phys, PH, " ")
+		for (k = 1; k <= np; k++) {
+			split(PH[k], pb, ":"); ph = pb[1]
+			row = row ";" mb(ph "rb") ";" mb(ph "tb") ";" cl[ph] + 0 ";" wk[ph] + 0 ";" ((ph in mn) ? mn[ph] : "") ";" ch[ph]
+			now = now " | " ph "-" pb[2] " rx " mb(ph "rb") " tx " mb(ph "tb") " Mb/s, " cl[ph] + 0 " clients"
+		}
+		row = row ";" anon + 0 ";" sunr + 0
+		now = now " | connections " ct ((ctnps == "") ? "" : " (+" ctnps "/s)")
+		if (csv != "") { print row >> csv; close(csv) }
+		print now > nf; close(nf)
+	}'
+}
+
+stat_loop() {
+	local c0 c1 t tw w0 w1 e0 e1 wd0 wd1 pd0 pd1 dt=$INTERVAL heat mem prev="" day k=0 phys="" lhdr="" seen="-" now_seen p np ready="" radios
+	# radios set up in /etc/config/wireless: load.csv waits for their phys (see below)
+	radios="$(uci -q show wireless 2>/dev/null | grep -c '=wifi-device$')"
+	c0="$(read_cpu)"
+	w0=$(( $(nstat wan rx_bytes) + $(nstat wan tx_bytes) ))
+	e0=$(( $(nstat eth0 rx_bytes) + $(nstat eth0 tx_bytes) ))
+	wd0="$(swdrop wan RxDiscarded)"; pd0="$(swdrop eth0 p08_RxDiscarded)"
+	while :; do
+		sleep "$INTERVAL"
+		refresh_dir; cur_dir
+		csv_header "$DIR/stat.csv" "time;uptime;load1;cpu%(softirq%) c0/c1/c2/c3;free_mem_MB;temp_soc;temp_wifi5;temp_wifi24;wan_Mb/s;eth0_Mb/s;dropped_WAN_ingress;dropped_CPU->switch;clients_5G;clients_2G;conntrack;temp_phy_wan"
+		c1="$(read_cpu)"
+		w1=$(( $(nstat wan rx_bytes) + $(nstat wan tx_bytes) ))
+		e1=$(( $(nstat eth0 rx_bytes) + $(nstat eth0 tx_bytes) ))
+		wd1="$(swdrop wan RxDiscarded)"; pd1="$(swdrop eth0 p08_RxDiscarded)"
+		t="$(temps)"; tw="$(wan_temp)"; mem="$(mem_mb)"
+		k=$((k + 1)); temp_track "$t;$tw" "$k"
+		echo "$(now);$(upt);$(cut -d' ' -f1 /proc/loadavg);$(cpu_pct "$c0" "$c1");$mem;$t;$(( (w1 - w0) * 8 / dt / 1000000 ));$(( (e1 - e0) * 8 / dt / 1000000 ));$(( ${wd1:-0} - ${wd0:-0} ));$(( ${pd1:-0} - ${pd0:-0} ));$(stations phy0-ap0);$(stations phy1-ap0);$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null);$tw" >> "$DIR/stat.csv"
+		for heat in $(echo "$t;$tw" | tr ';' ' '); do
+			[ "$heat" -ge "$TEMP_ALARM" ] 2>/dev/null && [ ! -e "$STATE/heat" ] && { touch "$STATE/heat"; event CIEPLO "temperature $heat °C (SoC;WiFi5;WiFi2.4;WAN PHY = $t;$tw)"; }
+		done
+		# heat alarm rearms after everything is 5 degrees below the threshold
+		[ -e "$STATE/heat" ] && [ -z "$(echo "$t" | tr ';' '\n' | awk -v a="$TEMP_ALARM" '$1 + 0 > a - 5')" ] && rm -f "$STATE/heat"
+		# The radios register some seconds after the logger has started at boot (with the
+		# BCM43684s at ~28 s, the logger at ~22 s): a header made from the first look had no
+		# WiFi columns for the whole boot (2026-10-03). So the phys are looked at every
+		# sample, and load.csv waits until there are as many as radios in the config or
+		# BOOT_GRACE has passed; load-now (for the events) is written from the start.
+		now_seen="$(ls /sys/class/ieee80211 2>/dev/null | tr '\n' ' ')"
+		if [ "$now_seen" != "$seen" ]; then
+			seen="$now_seen"; phys="$(phys_bands)"; lhdr="$(load_header "$phys")"
+		fi
+		if [ -z "$ready" ]; then
+			np=0; for p in $seen; do np=$((np + 1)); done
+			{ [ "$np" -ge "$radios" ] || [ "$(upt_s)" -ge "$BOOT_GRACE" ]; } && ready=1
+		fi
+		if [ -n "$ready" ]; then
+			csv_header "$DIR/load.csv" "$lhdr"
+			load_sample "$phys" "$DIR/load.csv"
+		else
+			load_sample "$phys"
+		fi
+		[ "$mem" -lt 20 ] && event PAMIEC "low free memory: $mem MB"
+		c0="$c1"; w0="$w1"; e0="$e1"; wd0="$wd1"; pd0="$pd1"
+		# without a USB stick the files live in RAM: keep them small
+		case "$DIR" in /tmp/*)
+			[ "$(du -k "$DIR" | tail -n1 | cut -f1)" -gt "$RAM_MAX_KB" ] && for f in "$DIR"/system.log "$DIR"/stat.csv "$DIR"/ping.csv "$DIR"/load.csv "$DIR"/wifi.csv; do
+				[ -s "$f" ] && tail -c 262144 "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+			done ;;
+		esac
+		# last sign of life of this session (with the load), for the next one if this ends badly
+		echo "$(now) up=$(upt) in $(basename "$DIR")$([ -s "$STATE/load-now" ] && echo " || load: $(cat "$STATE/load-now")")" > "$(dirname "$DIR")/sesja.zycie"
+		# daily summary for the day that just ended (only with the clock set by NTP)
+		if [ -e "$STATE/czas-ok" ]; then
+			day="$(date +%Y-%m-%d)"
+			# only the summary goes to the background: a whole "a && b && c &" list would
+			# be a background job every sample, and busybox ash keeps ~48 bytes of every
+			# job (+350 KB a day on the main router, 2026-10-17)
+			if [ -n "$prev" ] && [ "$day" != "$prev" ] && [ -d "$(dirname "$DIR")/$prev" ]; then
+				summary "$(dirname "$DIR")/$prev" &
+			fi
+			prev="$day"
+		fi
+		sync
+	done
+}
+
+gateway() { ip route show default 2>/dev/null | awk '/default/ {print $3; exit}'; }
+ping_one() { ping -c1 -W1 "$1" 2>/dev/null | sed -n 's/.*time=\([0-9.]*\).*/\1/p' | head -n1; }
+
+snapshot() {	# what the CPUs were doing at the start of a lag (at most once a minute)
+	local last=-60
+	[ -r "$STATE/snap" ] && read -r last < "$STATE/snap"
+	[ $(( $(upt_s) - last )) -ge 60 ] || return 0
+	upt_s > "$STATE/snap"
+	{
+		echo "===== $(now) up=$(upt) snapshot: $1"
+		# command lines can carry addresses (the share server listens on the LAN one)
+		top -bn1 2>/dev/null | head -n 20 | anon_filter
+		grep -E '^ *(NET_RX|NET_TX|TIMER|HRTIMER)' /proc/softirqs
+		cat /proc/net/softnet_stat
+	} >> "$DIR/migawki.log"
+}
+
+ping_loop() {	# events only on state changes (ok -> problem -> ok), with the duration
+	local h host rtt alarm st since where
+	while :; do
+		cur_dir
+		csv_header "$DIR/ping.csv" "time;uptime;target;rtt_ms"
+		for h in $TARGETS; do
+			host="$h"; [ "$h" = gateway ] && host="$(gateway)"
+			[ -n "$host" ] || continue
+			rtt="$(ping_one "$host")"
+			where=" ($host)"; [ "$ANON" = 1 ] && where=""
+			echo "$(now);$(upt);$h;${rtt:-loss}" >> "$DIR/ping.csv"
+			alarm=""
+			[ -z "$rtt" ] && alarm="no reply"
+			[ -n "$rtt" ] && [ "${rtt%.*}" -ge "$RTT_ALARM" ] 2>/dev/null && alarm="latency $rtt ms"
+			st="$STATE/ping-$(echo "$h" | tr -c 'a-zA-Z0-9.' '_')"
+			if [ -n "$alarm" ] && [ ! -e "$st" ]; then
+				upt_s > "$st"
+				event LAG "$h$where: $alarm"
+				snapshot "$h $alarm"
+			elif [ -z "$alarm" ] && [ -e "$st" ]; then
+				read -r since < "$st"; rm -f "$st"
+				# by uptime: a lag at boot ends after ntpd has moved the clock (said 1739 s for 13 s)
+				event LAG "$h$where: OK again after $(( $(upt_s) - since )) s"
+			fi
+		done
+		sleep "$PING_INTERVAL"
+	done
+}
+
+wifi_loop() {	# per client; with anonymize on the client is its alias (dev-1a2b), not its MAC
+	local ifc
+	while :; do
+		cur_dir
+		csv_header "$DIR/wifi.csv" "time;interface;client;signal_dBm;tx_bitrate;rx_bitrate;inactive_ms;tx_retries;tx_failed;connected_s"
+		for ifc in $(ls /sys/class/net 2>/dev/null | grep '^phy[0-9]*-ap[0-9]*$'); do
+			iw dev "$ifc" station dump 2>/dev/null | awk -v t="$(now)" -v i="$ifc" -v ANON="$ANON" -v SALT="$(salt)" "$ALIAS_AWK"'
+				function out() { if (m != "") print t ";" i ";" (ANON ? alias(m) : m) ";" s ";" tx ";" rx ";" ia ";" rt ";" fl ";" ct }
+				/^Station/ { out(); m = $2; s = tx = rx = ia = rt = fl = ct = "" }
+				/signal:/ { s = $2 }
+				/tx bitrate:/ { sub(/.*tx bitrate:[ \t]*/, ""); tx = $0 }
+				/rx bitrate:/ { sub(/.*rx bitrate:[ \t]*/, ""); rx = $0 }
+				/inactive time:/ { ia = $3 }
+				/tx retries:/ { rt = $3 }
+				/tx failed:/ { fl = $3 }
+				/connected time:/ { ct = $3 }
+				END { out() }' >> "$DIR/wifi.csv"
+		done
+		sleep 60
+	done
+}
+
+# ---------- summary ---------------------------------------------------------
+summary() {	# [day directory]
+	local d ev n
+	if [ -n "$1" ]; then d="$1"; else cur_dir; d="$DIR"; fi
+	ev="$d/zdarzenia.log"
+	{
+		echo "Summary: $(basename "$d") (generated $(now))"
+		echo
+		echo "Events by category:"
+		if [ -s "$ev" ]; then
+			sed -n 's/^[^[]*\[\([A-Z]*\)\].*/\1/p' "$ev" | sort | uniq -c | sort -rn | sed 's/^/  /'
+		else
+			echo "  no events"
+		fi
+		# left out of the events on purpose (see IGNORE), counted here so a flood shows
+		n="$(grep -c 'Flowring creation failed, code 1$' "$d/system.log" 2>/dev/null)"
+		[ "${n:-0}" -gt 0 ] && echo "  (and $n frames for WiFi clients that were not on that radio - brcmfmac \"Flowring creation failed, code 1\" in system.log, harmless)"
+		echo
+		echo "Starts and stops (a START without a STOP before it = crash, hang or power cut):"
+		grep -E '\[(START|STOP|NIECZYSTY)\]' "$ev" 2>/dev/null | sed 's/^/  /'
+		echo
+		if [ -s "$d/ping.csv" ]; then
+			echo "Ping - target: samples, no reply (%), max ms:"
+			awk -F';' 'NR > 1 { n[$3]++; if ($4 == "loss" || $4 == "strata") s[$3]++; else if ($4 + 0 > m[$3]) m[$3] = $4 + 0 }
+				END { for (k in n) printf "  %s: %d, %d (%.2f %%), %s\n", k, n[k], s[k], 100 * s[k] / n[k], m[k] }' "$d/ping.csv"
+			echo
+		fi
+		if [ -s "$d/stat.csv" ]; then
+			echo "Maxima (temp. SoC / WiFi 5 / WiFi 2.4 / WAN PHY °C; WAN Mb/s) and dropped frames in total (WAN ingress / CPU->switch):"
+			awk -F';' 'NR > 1 { if ($6 > a) a = $6; if ($7 > b) b = $7; if ($8 > c) c = $8; if ($16 > p) p = $16; if ($9 > w) w = $9; dw += $11; dc += $12
+				if (mn == "" || $5 + 0 < mn) mn = $5 + 0 }
+				END { printf "  %s / %s / %s / %s °C; WAN max %s Mb/s; dropped %d / %d; least free memory %s MB\n", a, b, c, p, w, dw, dc, mn }' "$d/stat.csv"
+		fi
+		if [ -s "$d/load.csv" ]; then
+			echo
+			echo "Load peaks (load.csv; when in brackets):"
+			awk -F';' '
+				function pk(k, u) { return (k in M) ? M[k] u " (" W[k] ")" : "-" }
+				NR == 1 { for (i = 1; i <= NF; i++) H[$i] = i; next }
+				{
+					for (k in H) { v = $H[k]; if (v != "" && v + 0 == v && (!(k in M) || v + 0 > M[k] + 0)) { M[k] = v; W[k] = substr($1, 12, 8) } }
+					v = $H["mem_avail_MB"]; if (v != "" && (mn == "" || v + 0 < mn + 0)) { mn = v; mw = substr($1, 12, 8) }
+				}
+				END {
+					printf "  CPU busy %s, softirq %s, load1 %s; least free memory %s MB (%s)\n", pk("cpu_busy_pct", " %"), pk("cpu_softirq_pct", " %"), pk("load1", ""), mn, mw
+					printf "  WAN rx %s, tx %s; LAN rx %s, tx %s\n", pk("wan_rx_Mbps", " Mb/s"), pk("wan_tx_Mbps", " Mb/s"), pk("lan_rx_Mbps", " Mb/s"), pk("lan_tx_Mbps", " Mb/s")
+					printf "  connections %s, new %s, dropped by conntrack %s\n", pk("conntrack", ""), pk("ct_new_per_s", "/s"), pk("ct_dropped", "")
+					for (k in H) if (k ~ /_clients$/) printf "  %s: %s clients, traffic rx %s / tx %s\n", substr(k, 1, length(k) - 8), pk(k, ""), pk(substr(k, 1, length(k) - 8) "_rx_Mbps", " Mb/s"), pk(substr(k, 1, length(k) - 8) "_tx_Mbps", " Mb/s")
+				}' "$d/load.csv"
+			echo
+			echo "Problems and the load in the 5 minutes before (CPU busy average / highest, WAN rx / tx average, connections, WiFi clients):"
+			awk -F';' -v ev="$ev" '
+				function sec(ts,   a) { split(substr(ts, 12, 8), a, ":"); return a[1] * 3600 + a[2] * 60 + a[3] }
+				NR == 1 { for (i = 1; i <= NF; i++) H[$i] = i; next }
+				{
+					n++; S[n] = sec($1); CPU[n] = $H["cpu_busy_pct"] + 0; WR[n] = $H["wan_rx_Mbps"] + 0; WT[n] = $H["wan_tx_Mbps"] + 0
+					CT[n] = $H["conntrack"] + 0; c = 0; for (k in H) if (k ~ /_clients$/) c += $H[k]; CL[n] = c
+				}
+				END {
+					while ((getline l < ev) > 0) {
+						if (l !~ /\[(JADRO|NIECZYSTY|WIFI|SIEC|USLUGA|USB|LAG|PAMIEC|CIEPLO)\]/ || l ~ /OK again|link is up/) continue
+						match(l, /\[[A-Z]+\]/); cat = substr(l, RSTART, RLENGTH); txt = substr(l, RSTART + RLENGTH + 1)
+						np++
+						if (cat == "[NIECZYSTY]") {	# the crash was before this start: its load is in the last sign of life
+							printf "  %s %s %s\n", substr(l, 12, 8), cat, substr(txt, 1, 400)
+							continue
+						}
+						sub(/ \|\| load:.*/, "", txt)
+						t = sec(l); m = sc = mx = wr = wt = 0
+						for (i = 1; i <= n; i++) if (S[i] <= t && S[i] > t - 300) { m++; sc += CPU[i]; if (CPU[i] > mx) mx = CPU[i]; wr += WR[i]; wt += WT[i]; ct = CT[i]; cl = CL[i] }
+						if (!m) { printf "  %s %s %s\n      (no load samples in the 5 minutes before)\n", substr(l, 12, 8), cat, substr(txt, 1, 100); continue }
+						busy = (sc / m >= 70 || wr / m >= 500 || wt / m >= 500); hi += busy; nm++
+						printf "  %s %s %s\n      CPU %d / %d %%, WAN %.0f / %.0f Mb/s, %d connections, %d clients%s\n", substr(l, 12, 8), cat, substr(txt, 1, 100), sc / m, mx, wr / m, wt / m, ct, cl, busy ? "  <- under load" : ""
+					}
+					close(ev)
+					if (!np) print "  no problems"
+					else if (nm) printf "\n  %d of %d problems with load samples happened under load (CPU >= 70 %% or WAN >= 500 Mb/s on average in the 5 minutes before).\n", hi, nm
+				}' "$d/load.csv"
+		fi
+		if [ -s "$STATE/temperatury" ]; then
+			echo
+			sed 's/^/  /' "$STATE/temperatury"
+		fi
+	} > "$d/podsumowanie.txt"
+}
+
+# ---------- pstore: the log of the boot before (task #107) ----------------------
+# Records a pstore backend kept over a restart (console log of the previous boot,
+# oops/panic dumps) are copied next to the session's files and erased from pstore
+# only once they are on the stick. ramoops cannot keep anything on this board: CFE
+# starts the memory controller's scrambler with a new random key at every boot, so
+# RAM reads back as noise after any reset (tried 2026-09-29); this waits for a
+# backend on flash.
+PSTORE=/sys/fs/pstore
+pstore_collect() {	# <session number>
+	local f d crash=""
+	ls "$PSTORE"/* >/dev/null 2>&1 || return 0
+	d="$DIR/pstore-przed-s$1"
+	mkdir -p "$d" || return 0
+	for f in "$PSTORE"/*; do
+		cp "$f" "$d/" 2>/dev/null || continue
+		case "${f##*/}" in dmesg-*) crash="$crash ${f##*/}" ;; esac
+	done
+	sync
+	case "$DIR" in
+	"$RAMDIR"/*)
+		[ -n "$crash" ] && event JADRO "kernel crash before this start (pstore):$crash -> $(basename "$d"); without a USB stick the record stays in pstore"
+		return 0
+		;;
+	esac
+	[ -n "$crash" ] && event JADRO "kernel crash before this start (pstore):$crash -> $(basename "$d")"
+	rm -f "$PSTORE"/*
+}
+
+# ---------- main --------------------------------------------------------------
+# Never "kill 0": procd services share process group 1 with procd itself, so that
+# would take the whole system down. Stop exactly our own loops and what they started.
+kill_tree() {	# <pid>: the process and all its descendants
+	local c
+	for c in $(awk '{ l = $0; sub(/^[0-9]+ \(.*\) /, "", l); split(l, a, " "); print $1, a[2] }' \
+			/proc/[0-9]*/stat 2>/dev/null | awk -v p="$1" '$2 == p {print $1}'); do
+		kill_tree "$c"
+	done
+	kill -TERM "$1" 2>/dev/null
+}
+
+PIDS=
+cleanup() {
+	local p
+	trap - TERM INT
+	event STOP "session $(cat "$STATE/sesja" 2>/dev/null): recorder stopped (clean shutdown)"
+	cur_dir
+	sed -i 's/^czysto=.*/czysto=1/' "$(dirname "$DIR")/sesja.stan" 2>/dev/null
+	sync
+	for p in $PIDS; do kill_tree "$p"; done
+	kill "$(cat "$STATE/logread.pid" 2>/dev/null)" 2>/dev/null
+	rm -f "$STATE/pids" "$STATE/logread.pid"
+	exit 0
+}
+
+run() {
+	local root last k v n=0 p_start="" p_clean="" life="" had_state=""
+	root="$(usb_root)" || root="$RAMDIR"
+	mkdir -p "$root"
+	# the previous session, as it left its state on the stick
+	if [ -s "$root/sesja.stan" ]; then
+		had_state=1
+		while IFS='=' read -r k v; do
+			case "$k" in
+			numer) n="$v" ;;
+			start) p_start="$v" ;;
+			czysto) p_clean="$v" ;;
+			esac
+		done < "$root/sesja.stan"
+		[ -r "$root/sesja.zycie" ] && read -r life < "$root/sesja.zycie"
+	else
+		# no state yet (older version): the last START/STOP record of any directory
+		last="$(cat "$root"/*/zdarzenia.log 2>/dev/null | grep -E '\[(START|STOP)\]' | tail -n1)"
+	fi
+	[ "$n" -ge 0 ] 2>/dev/null || n=0
+	echo $((n + 1)) > "$STATE/sesja"
+	refresh_dir; cur_dir
+	if [ -n "$had_state" ]; then
+		[ "$p_clean" = 1 ] || event NIECZYSTY "session $n (start $p_start) ended without a STOP record - crash, hang or power cut; last sign of life: ${life:-none}"
+	else
+		case "$last" in
+		*"[START]"*) event NIECZYSTY "previous run without a STOP record (crash, hang or power cut); last START/STOP record: ${last%% \[*}" ;;
+		esac
+	fi
+	printf 'numer=%s\nstart=%s\nczysto=0\n' "$((n + 1))" "$(now) up=$(upt)" > "$root/sesja.stan"
+	echo "$(now) up=$(upt) in $(basename "$DIR")" > "$root/sesja.zycie"
+	event START "session $((n + 1)): recorder start: $(sed -n 's/^DISTRIB_DESCRIPTION=//p' /etc/openwrt_release 2>/dev/null | tr -d "'"), kernel $(uname -r), writing to $DIR$([ -e "$STATE/czas-ok" ] || echo ' (clock not set by NTP)')"
+	dmesg 2>/dev/null | anon_filter > "$DIR/dmesg-start-s$((n + 1))-$(date +%H%M%S).txt"
+	pstore_collect "$((n + 1))"
+	sync
+	# the 24 h temperature buffer survives a reboot on the stick
+	[ -s "$TBUF" ] || cp "$(dirname "$DIR")/temps-24h.csv" "$TBUF" 2>/dev/null
+	# leftovers of an instance that was killed without its cleanup
+	[ -s "$STATE/pids" ] && for p in $(cat "$STATE/pids"); do kill_tree "$p"; done
+	[ -s "$STATE/logread.pid" ] && kill "$(cat "$STATE/logread.pid")" 2>/dev/null
+	# a lag still open and the last snapshot are per run (up to 2.0.0 they held clock
+	# seconds, now uptime): a lag that goes on is reported again by this session
+	rm -f "$STATE"/ping-* "$STATE/snap"
+	trap cleanup TERM INT
+	log_stream & PIDS="$PIDS $!"
+	stat_loop & PIDS="$PIDS $!"
+	ping_loop & PIDS="$PIDS $!"
+	wifi_loop & PIDS="$PIDS $!"
+	echo "$PIDS" > "$STATE/pids"
+	wait
+}
+
+case "${1:-run}" in
+run) run ;;
+podsumuj) [ -e "$STATE/dir" ] || refresh_dir; summary "$2"; cur_dir; cat "${2:-$DIR}/podsumowanie.txt" ;;
+status) [ -e "$STATE/dir" ] || refresh_dir; cur_dir; echo "writing to: $DIR"; [ -s "$STATE/load-now" ] && echo "load now: $(cat "$STATE/load-now")"; ls -la "$DIR" 2>/dev/null; echo; cat "$STATE/temperatury" 2>/dev/null ;;
+*) sed -n '4,30p' "$0"; exit 1 ;;
+esac

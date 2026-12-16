@@ -1,0 +1,19 @@
+{
+	"luci-app-ledcenter": {
+		"description": "Grant access to AX6000 LED configuration",
+		"read": {
+			"uci": [ "ledcenter" ],
+			"file": {
+				"/tmp/led_state": [ "read" ],
+				"/tmp/led_error": [ "read" ]
+			}
+		},
+		"write": {
+			"uci": [ "ledcenter" ],
+			"file": {
+				"/usr/bin/led-ax6000 *": [ "exec" ],
+				"/etc/init.d/led-ax6000 *": [ "exec" ]
+			}
+		}
+	}
+}

@@ -1,0 +1,346 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sun, 27 Sep 2026 19:30:00 +0200
+Subject: [PATCH] pmdomain: bcm-pmb: reach the BPCMs through the PMC on BCM4908
+
+On the Archer AX6000 about one boot in twenty (1 of 23 in a series of
+restarts, earlier "one in ~14") died at 1.6-2.5 s in a synchronous external
+abort on the very first register read of a PCIe controller, pcie0 or pcie1,
+in brcm_pcie_bridge_sw_init_set_generic().
+
+CFE starts the PMC in its DQM mode with an AVS tracking patch, and that
+firmware keeps both PMB masters busy: sampling their control registers shows
+the PMC reading ring oscillator counts (BPCM offset 0x1c) of one device
+after another, every 4 ms, on bus 0 and bus 1. bcm-pmb drives the same
+masters directly, and nothing arbitrates between the two. A host
+transaction that overlaps one of the PMC's can be lost or return the PMC's
+data; a lost power-up request leaves the PCIe core off, and bcm-pmb did not
+check - it wrote the request and returned. The rate fits: the PMC keeps a
+master busy a percent or two of the time and a boot makes a handful of
+host transactions.
+
+The BCA SDK never uses the PMB masters while the PMC firmware runs; in DQM
+mode ReadBPCMRegister()/WriteBPCMRegister() send commands 11 and 13 to the
+PMC's mailbox and the PMC serialises them with its own work. Do the same:
+when the device tree gives the PMC's DQM block as a second region and the
+PMC answers a revision request there, every BPCM access goes through the
+mailbox (request queue 0, reply queue 1, as in the SDK's SendAndWait()).
+Without the region, or without an answer, nothing changes.
+
+Also stop trusting a power-up request: wait until the zone reports it is on,
+and ask again if it does not.
+
+The PMC also drives the PVT monitor all the time - its control register
+flips between 0x7c3a and 0x7c3b every 4 ms, a core voltage conversion
+(channel 3) - so a host that switches the channel to read the temperature
+disturbs the voltage measurement of the AVS loop. Export
+bcm_pmb_get_pvt(), the SDK's GetPVT() (command 21), so the temperature
+driver can have the PMC take the reading. Note the command numbers: 70 is
+GetPVT on the BCM6838; the BCM4908 PMC rejects it as an invalid command.
+
+Checked on the router with a user-space mailbox client before writing this:
+revision 0x4908/0x1a4a, GetPVT channel 0 -> 733 (53.0 C, the same as the
+direct reading), channel 3 -> 769 (944 mV), ReadBpcmReg of the pcie0,
+pcie1 and USB zones -> 0x2c001904 / 0x2c001900 (on), pcie2 -> 0xca481004
+(off); 2-4.5 ms per command.
+
+The board DTS gets the mailbox region, reg <0x201800 0x800> (PMC + 0x1800).
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-tplink-archer-ax6000-v1.dts
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-tplink-archer-ax6000-v1.dts
+@@ -104,6 +104,17 @@
+ 	status = "okay";
+ };
+ 
++/*
++ * The PMC's mailbox (its DQM block, PMC + 0x1800) as a second region of the
++ * PMB node. The PMC firmware that CFE starts keeps both PMB masters busy with
++ * its AVS loop; with the mailbox, bcm-pmb asks the PMC for every BPCM access
++ * instead of racing it (task #125: a lost power-up request left a PCIe core
++ * off about once in twenty boots).
++ */
++&pmb {
++	reg = <0x2800c0 0x40>, <0x201800 0x800>;
++};
++
+ /* PCIe0/1: the two BCM43684 WiFi chips (5 GHz on pcie0, 2.4 GHz on pcie1).
+  * PERST# is the MISC pcie_reset controller, which pcie-brcmstb only uses under
+  * the name "perst" (mainline's bcm4908.dtsi calls it "pcie"), and each
+--- a/drivers/pmdomain/bcm/bcm-pmb.c
++++ b/drivers/pmdomain/bcm/bcm-pmb.c
+@@ -6,7 +6,9 @@
+ 
+ #include <dt-bindings/soc/bcm-pmb.h>
+ #include <linux/io.h>
++#include <linux/iopoll.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_domain.h>
+@@ -66,14 +68,41 @@
+ #define  BPCM_ZONE_FREQ_SCALAR_CONTROL			0x0c
+ #define  BPCM_ZONE_SIZE					0x10
+ 
++/*
++ * The PMC's mailbox: DQM queue 0 takes requests, queue 1 returns replies.
++ * Offsets are from the PMC's DQM block (PMC + 0x1800), the layout of the
++ * BCA SDK's struct Pmc (4908_map_part.h) and SendAndWait() (pmc_drv.c).
++ */
++#define PMC_DQM_NOT_EMPTY_STS				0x20
++#define PMC_DQM_QDATA(q, w)				(0x400 + (q) * 0x10 + (w) * 4)
++#define PMC_DQM_REQ					0
++#define PMC_DQM_RPL					1
++
++/* PMC firmware commands, numbered as for the BCM4908 (not the BCM6838) */
++#define PMC_CMD_READ_BPCM_REG				11
++#define PMC_CMD_WRITE_BPCM_REG				13
++#define PMC_CMD_GET_PVT					21
++#define PMC_CMD_REVISION				28
++
++/* a reply takes 2-5 ms (the PMC answers between the steps of its AVS loop);
++ * the BCA SDK waits without a limit
++ */
++#define PMC_REPLY_TIMEOUT_US				100000
++
+ struct bcm_pmb {
+ 	struct device *dev;
+ 	void __iomem *base;
+ 	spinlock_t lock;
+ 	bool little_endian;
+ 	struct genpd_onecell_data genpd_onecell_data;
++	void __iomem *dqm;	/* PMC mailbox; NULL: PMB masters directly */
++	struct mutex dqm_lock;
++	u8 dqm_msg_id;
+ };
+ 
++/* the controller whose PMC answers, for bcm_pmb_get_pvt() */
++static struct bcm_pmb *bcm_pmb_pmc;
++
+ struct bcm_pmb_pd_data {
+ 	const char * const name;
+ 	int id;
+@@ -87,6 +116,104 @@ struct bcm_pmb_pm_domain {
+ 	struct generic_pm_domain genpd;
+ };
+ 
++/*
++ * On the BCM4908 CFE leaves the PMC running firmware whose AVS tracking reads
++ * ring oscillator counts over both PMB masters every few milliseconds. The
++ * masters have no arbitration between the PMC and the host: a host transaction
++ * that overlaps one of the PMC's can be lost or return the PMC's data. A lost
++ * power-up request left a PCIe core unpowered about once in twenty boots, and
++ * the first read of its registers ended in a synchronous external abort. The
++ * BCA SDK does not touch the masters while the PMC firmware runs; it sends
++ * every BPCM access to the PMC as a mailbox command, and the PMC serialises it
++ * with its own work. Do the same when the device tree describes the mailbox
++ * and the PMC answers there.
++ */
++static int bcm_pmb_dqm_cmd(struct bcm_pmb *pmb, u8 cmd, u32 word1, u32 word2,
++			   u32 word3, u32 *reply2, u32 *reply3)
++{
++	u32 sts, r0 = 0, r2, r3;
++	int i, err;
++	u8 id;
++
++	mutex_lock(&pmb->dqm_lock);
++
++	/* a reply nobody collected would be taken for this one */
++	for (i = 0; i < 4 && readl(pmb->dqm + PMC_DQM_NOT_EMPTY_STS) &
++			     BIT(PMC_DQM_RPL); i++) {
++		r0 = readl(pmb->dqm + PMC_DQM_QDATA(PMC_DQM_RPL, 0));
++		readl(pmb->dqm + PMC_DQM_QDATA(PMC_DQM_RPL, 1));
++		readl(pmb->dqm + PMC_DQM_QDATA(PMC_DQM_RPL, 2));
++		readl(pmb->dqm + PMC_DQM_QDATA(PMC_DQM_RPL, 3));
++		dev_warn(pmb->dev, "PMC: dropped a stale reply 0x%08x\n", r0);
++	}
++
++	id = ++pmb->dqm_msg_id;
++	writel(cmd | id << 16, pmb->dqm + PMC_DQM_QDATA(PMC_DQM_REQ, 0));
++	writel(word1, pmb->dqm + PMC_DQM_QDATA(PMC_DQM_REQ, 1));
++	writel(word2, pmb->dqm + PMC_DQM_QDATA(PMC_DQM_REQ, 2));
++	writel(word3, pmb->dqm + PMC_DQM_QDATA(PMC_DQM_REQ, 3));
++
++	err = readl_poll_timeout(pmb->dqm + PMC_DQM_NOT_EMPTY_STS, sts,
++				 sts & BIT(PMC_DQM_RPL), 100,
++				 PMC_REPLY_TIMEOUT_US);
++	if (!err) {
++		r0 = readl(pmb->dqm + PMC_DQM_QDATA(PMC_DQM_RPL, 0));
++		readl(pmb->dqm + PMC_DQM_QDATA(PMC_DQM_RPL, 1));
++		r2 = readl(pmb->dqm + PMC_DQM_QDATA(PMC_DQM_RPL, 2));
++		r3 = readl(pmb->dqm + PMC_DQM_QDATA(PMC_DQM_RPL, 3));
++
++		if ((r0 & 0xff) != cmd || ((r0 >> 16) & 0xff) != id) {
++			err = -EBADMSG;
++		} else if ((r0 >> 8) & 0xff) {
++			err = -EIO;
++		} else {
++			if (reply2)
++				*reply2 = r2;
++			if (reply3)
++				*reply3 = r3;
++		}
++	}
++
++	mutex_unlock(&pmb->dqm_lock);
++
++	if (err)
++		dev_err(pmb->dev, "PMC command %u (0x%x 0x%x 0x%x) failed: %d, reply 0x%08x\n",
++			cmd, word1, word2, word3, err, r0);
++	return err;
++}
++
++/* BPCM device address as the PMC takes it: bus in bits 9:8 */
++static u32 bcm_pmb_dqm_dev(int bus, u8 device)
++{
++	return (bus << 8 | device) << 10;
++}
++
++/**
++ * bcm_pmb_get_pvt() - have the PMC take one PVT monitor reading
++ * @sel: PVTMON channel: 0 die temperature, 3 core voltage
++ * @raw: the 10-bit ADC code
++ *
++ * The PMC firmware drives the PVT monitor for its AVS loop all the time, so
++ * the host cannot switch its channel without disturbing the voltage the PMC
++ * measures. Letting the PMC take the reading avoids that.
++ *
++ * Return: 0, or -ENODEV when no PMC answers on its mailbox.
++ */
++int bcm_pmb_get_pvt(unsigned int sel, u32 *raw)
++{
++	struct bcm_pmb *pmb = READ_ONCE(bcm_pmb_pmc);
++	int err;
++
++	if (!pmb)
++		return -ENODEV;
++
++	err = bcm_pmb_dqm_cmd(pmb, PMC_CMD_GET_PVT, 0, sel, 0, raw, NULL);
++	if (!err)
++		*raw &= 0x3ff;
++	return err;
++}
++EXPORT_SYMBOL_GPL(bcm_pmb_get_pvt);
++
+ static int bcm_pmb_bpcm_read(struct bcm_pmb *pmb, int bus, u8 device,
+ 			     int offset, u32 *val)
+ {
+@@ -94,6 +221,11 @@ static int bcm_pmb_bpcm_read(struct bcm_
+ 	unsigned long flags;
+ 	int err;
+ 
++	if (pmb->dqm)
++		return bcm_pmb_dqm_cmd(pmb, PMC_CMD_READ_BPCM_REG,
++				       bcm_pmb_dqm_dev(bus, device),
++				       offset >> 2, 0, val, NULL);
++
+ 	spin_lock_irqsave(&pmb->lock, flags);
+ 	err = bpcm_rd(base, device, offset, val);
+ 	spin_unlock_irqrestore(&pmb->lock, flags);
+@@ -111,6 +243,11 @@ static int bcm_pmb_bpcm_write(struct bcm
+ 	unsigned long flags;
+ 	int err;
+ 
++	if (pmb->dqm)
++		return bcm_pmb_dqm_cmd(pmb, PMC_CMD_WRITE_BPCM_REG,
++				       bcm_pmb_dqm_dev(bus, device),
++				       offset >> 2, val, NULL, NULL);
++
+ 	val = pmb->little_endian ? cpu_to_le32(val) : cpu_to_be32(val);
+ 
+ 	spin_lock_irqsave(&pmb->lock, flags);
+@@ -144,8 +281,8 @@ static int bcm_pmb_power_off_zone(struct
+ static int bcm_pmb_power_on_zone(struct bcm_pmb *pmb, int bus, u8 device,
+ 				 int zone)
+ {
+-	int offset;
+-	u32 val;
++	int offset, tries, polls;
++	u32 val, state = 0;
+ 	int err;
+ 
+ 	offset = BPCM_ZONE0 + zone * BPCM_ZONE_SIZE + BPCM_ZONE_CONTROL;
+@@ -154,17 +291,36 @@ static int bcm_pmb_power_on_zone(struct
+ 	if (err)
+ 		return err;
+ 
+-	if (!(val & BPCM_ZONE_CONTROL_PWR_ON_STATE)) {
+-		val &= ~BPCM_ZONE_CONTROL_PWR_DN_REQ;
+-		val |= BPCM_ZONE_CONTROL_DPG_CTL_EN;
+-		val |= BPCM_ZONE_CONTROL_PWR_UP_REQ;
+-		val |= BPCM_ZONE_CONTROL_MEM_PWR_CTL_EN;
+-		val |= BPCM_ZONE_CONTROL_BLK_RESET_ASSERT;
++	if (val & BPCM_ZONE_CONTROL_PWR_ON_STATE)
++		return 0;
+ 
++	val &= ~BPCM_ZONE_CONTROL_PWR_DN_REQ;
++	val |= BPCM_ZONE_CONTROL_DPG_CTL_EN;
++	val |= BPCM_ZONE_CONTROL_PWR_UP_REQ;
++	val |= BPCM_ZONE_CONTROL_MEM_PWR_CTL_EN;
++	val |= BPCM_ZONE_CONTROL_BLK_RESET_ASSERT;
++
++	/*
++	 * Do not return before the zone says it is on: a caller may touch the
++	 * block's registers right away, and a block that is still off answers
++	 * with a bus error. Asking again covers a request that got lost.
++	 */
++	for (tries = 0; tries < 3; tries++) {
+ 		err = bcm_pmb_bpcm_write(pmb, bus, device, offset, val);
++		if (err)
++			return err;
++
++		for (polls = 0; polls < 20; polls++) {
++			usleep_range(500, 1000);
++			if (!bcm_pmb_bpcm_read(pmb, bus, device, offset, &state) &&
++			    (state & BPCM_ZONE_CONTROL_PWR_ON_STATE))
++				return 0;
++		}
++		dev_warn(pmb->dev, "BPCM %d:%u zone %d not on after power-up request (0x%08x)\n",
++			 bus, device, zone, state);
+ 	}
+ 
+-	return err;
++	return -ETIMEDOUT;
+ }
+ 
+ static int bcm_pmb_power_off_device(struct bcm_pmb *pmb, int bus, u8 device)
+@@ -290,9 +446,28 @@ static int bcm_pmb_probe(struct platform
+ 		return PTR_ERR(pmb->base);
+ 
+ 	spin_lock_init(&pmb->lock);
++	mutex_init(&pmb->dqm_lock);
+ 
+ 	pmb->little_endian = !of_device_is_big_endian(dev->of_node);
+ 
++	/* optional second region: the PMC's DQM block (mailbox) */
++	if (platform_get_resource(pdev, IORESOURCE_MEM, 1)) {
++		u32 chip = 0, rev = 0;
++
++		pmb->dqm = devm_platform_ioremap_resource(pdev, 1);
++		if (IS_ERR(pmb->dqm))
++			return PTR_ERR(pmb->dqm);
++
++		if (bcm_pmb_dqm_cmd(pmb, PMC_CMD_REVISION, 0, 0, 0, &chip, &rev)) {
++			dev_warn(dev, "PMC does not answer, using the PMB masters directly\n");
++			pmb->dqm = NULL;
++		} else {
++			dev_info(dev, "BPCM access through the PMC mailbox (PMC %x rev 0x%x)\n",
++				 chip, rev);
++			WRITE_ONCE(bcm_pmb_pmc, pmb);
++		}
++	}
++
+ 	table = of_device_get_match_data(dev);
+ 	if (!table)
+ 		return -EINVAL;
+--- a/include/linux/reset/bcm63xx_pmb.h
++++ b/include/linux/reset/bcm63xx_pmb.h
+@@ -77,4 +77,7 @@ static inline int bpcm_wr(void __iomem *
+ 	return ret;
+ }
+ 
++/* bcm-pmb: have the BCM4908 PMC take one PVT monitor reading (0 or -ENODEV) */
++int bcm_pmb_get_pvt(unsigned int sel, u32 *raw);
++
+ #endif /* __BCM63XX_PMB_H */

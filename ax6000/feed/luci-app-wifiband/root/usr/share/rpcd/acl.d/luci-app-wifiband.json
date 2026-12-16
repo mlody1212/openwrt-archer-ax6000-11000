@@ -1,0 +1,14 @@
+{
+	"luci-app-wifiband": {
+		"description": "Grant access to the per-device WiFi band pinning",
+		"read": {
+			"uci": [ "wifiband" ],
+			"ubus": {
+				"luci-rpc": [ "getHostHints" ]
+			}
+		},
+		"write": {
+			"uci": [ "wifiband" ]
+		}
+	}
+}

@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mlody1212 <kudzo51@gmail.com>
+Date: Thu, 12 Nov 2026 21:01:50 +0100
+Subject: [PATCH] net: bcm4908_enet: restart the interface after a TX timeout
+
+OpenWrt only, not sent upstream. A stall of the TX ring used to be
+silent: tx_packets froze and nothing was logged. Implement
+ndo_tx_timeout: log the ring indexes and restart the interface (stop
+and open under RTNL, from a work item), so that a stall shows in the
+log and the router recovers without a reboot.
+
+This was part of the old 735; the ring fixes from it are now the
+upstream series before this patch.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+ drivers/net/ethernet/broadcom/bcm4908_enet.c | 33 ++++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+
+--- a/drivers/net/ethernet/broadcom/bcm4908_enet.c
++++ b/drivers/net/ethernet/broadcom/bcm4908_enet.c
+@@ -12,6 +12,7 @@
+ #include <linux/of.h>
+ #include <linux/of_net.h>
+ #include <linux/platform_device.h>
++#include <linux/rtnetlink.h>
+ #include <linux/slab.h>
+ #include <linux/string.h>
+ #include <net/netdev_queues.h>
+@@ -86,6 +87,8 @@ struct bcm4908_enet {
+ 
+ 	struct bcm4908_enet_dma_ring tx_ring;
+ 	struct bcm4908_enet_dma_ring rx_ring;
++
++	struct work_struct reset_work;
+ };
+ 
+ /***
+@@ -601,6 +604,32 @@ static int bcm4908_enet_stop(struct net_
+ 	return 0;
+ }
+ 
++static void bcm4908_enet_reset_work(struct work_struct *work)
++{
++	struct bcm4908_enet *enet = container_of(work, struct bcm4908_enet,
++						 reset_work);
++	struct net_device *netdev = enet->netdev;
++
++	rtnl_lock();
++	if (netif_running(netdev)) {
++		bcm4908_enet_stop(netdev);
++		if (bcm4908_enet_open(netdev))
++			netdev_err(netdev, "Failed to restart after TX timeout\n");
++	}
++	rtnl_unlock();
++}
++
++static void bcm4908_enet_tx_timeout(struct net_device *netdev,
++				    unsigned int txqueue)
++{
++	struct bcm4908_enet *enet = netdev_priv(netdev);
++
++	netdev_err(netdev, "TX timeout (read_idx %d, write_idx %d), restarting DMA\n",
++		   READ_ONCE(enet->tx_ring.read_idx),
++		   READ_ONCE(enet->tx_ring.write_idx));
++	schedule_work(&enet->reset_work);
++}
++
+ /* One descriptor always stays unused, so read_idx == write_idx can only
+  * mean an empty ring
+  */
+@@ -823,6 +852,7 @@ static const struct net_device_ops bcm49
+ 	.ndo_start_xmit = bcm4908_enet_start_xmit,
+ 	.ndo_set_mac_address = eth_mac_addr,
+ 	.ndo_change_mtu = bcm4908_enet_change_mtu,
++	.ndo_tx_timeout = bcm4908_enet_tx_timeout,
+ };
+ 
+ static int bcm4908_enet_probe(struct platform_device *pdev)
+@@ -870,6 +900,8 @@ static int bcm4908_enet_probe(struct pla
+ 	netdev->min_mtu = ETH_ZLEN;
+ 	netdev->mtu = ETH_DATA_LEN;
+ 	netdev->max_mtu = ENET_MTU_MAX;
++	netdev->watchdog_timeo = 5 * HZ;
++	INIT_WORK(&enet->reset_work, bcm4908_enet_reset_work);
+ 	netif_napi_add_tx(netdev, &enet->tx_ring.napi, bcm4908_enet_poll_tx);
+ 	netif_napi_add(netdev, &enet->rx_ring.napi, bcm4908_enet_poll_rx);
+ 
+@@ -892,6 +924,7 @@ static void bcm4908_enet_remove(struct p
+ 	struct bcm4908_enet *enet = platform_get_drvdata(pdev);
+ 
+ 	unregister_netdev(enet->netdev);
++	cancel_work_sync(&enet->reset_work);
+ 	netif_napi_del(&enet->rx_ring.napi);
+ 	netif_napi_del(&enet->tx_ring.napi);
+ 	bcm4908_enet_dma_free(enet);

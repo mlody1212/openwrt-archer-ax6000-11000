@@ -1,0 +1,61 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: msgbuf: test knob, and the current read pointer in msgbuf_stats
+
+To find out what stalls a broadcast flowring, and to test what follows it:
+
+- bcmc_test_freeze posts nothing to broadcast flowrings, as if the firmware had
+  stopped reading them. Off by default;
+- msgbuf_stats reads the read pointer of each flowring from the device, instead
+  of showing the value of the last time the ring was full;
+- opening a broadcast flowring is logged.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -107,6 +107,13 @@
+ 
+ #define BRCMF_MSGBUF_BCMC_RESTART_INTERVAL	(60 * HZ)
+ 
++/* Test only: nothing is posted to a broadcast flowring, as if the firmware had
++ * stopped reading it.
++ */
++static bool brcmf_bcmc_test_freeze;
++module_param_named(bcmc_test_freeze, brcmf_bcmc_test_freeze, bool, 0644);
++MODULE_PARM_DESC(bcmc_test_freeze, "Test: post nothing to broadcast flowrings");
++
+ /*
+  * Frames still out when their flowring went away. brcmf_msgbuf_delete_flowring()
+  * waits up to 100 ms for their TX status and then gives up on them; the
+@@ -1123,6 +1130,10 @@
+ 	u16 dma_offset;
+ 	u16 hdr_len;
+ 
++	if (READ_ONCE(brcmf_bcmc_test_freeze) && flow->rings[flowid] &&
++	    is_broadcast_ether_addr(flow->hash[flow->rings[flowid]->hash_id].mac))
++		return;
++
+ 	commonring = msgbuf->flowrings[flowid];
+ 	if (!brcmf_commonring_write_available(commonring))
+ 		return;
+@@ -2068,6 +2079,8 @@
+ 		  status);
+ 
+ 	brcmf_flowring_open(msgbuf->flow, flowid);
++	if (is_broadcast_ether_addr(msgbuf->flow->hash[msgbuf->flow->rings[flowid]->hash_id].mac))
++		wiphy_info(drvr->wiphy, "broadcast flowring %u open\n", flowid);
+ 
+ 	brcmf_msgbuf_schedule_txdata(msgbuf, flowid, true);
+ }
+@@ -2468,6 +2481,11 @@
+ 			continue;
+ 		commonring = msgbuf->flowrings[i];
+ 		hash = &msgbuf->flow->hash[ring->hash_id];
++		/* the value now, not the one of the last time the ring was full */
++		brcmf_commonring_lock(commonring);
++		if (commonring->cr_update_rptr)
++			commonring->cr_update_rptr(commonring->cr_ctx);
++		brcmf_commonring_unlock(commonring);
+ 		seq_printf(seq, "id %3u: rp %4u, wp %4u, qlen %4u, blocked %u, out %d, dropped %u\n"
+ 				"        ifidx %u, fifo %u, da %pM\n",
+ 				i, commonring->r_ptr, commonring->w_ptr,

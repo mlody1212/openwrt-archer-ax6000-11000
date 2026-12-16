@@ -1,0 +1,24 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# WPS: both bands of the Archer AX6000 are one WPS device (2026-09-30).
+#
+# /lib/ax6000/wifi-config.sh sets wps_independent=0 next to wps_pushbutton=1, but
+# it runs once per router (marker /etc/ax6000-wifi-configured), so a router that
+# keeps its settings across sysupgrade never gets that. With OpenWrt's default
+# wps_independent=1 each band has its own UUID - a client that sees two
+# registrars in push-button mode with different UUIDs may call it a PBC session
+# overlap and give up - and pairing on one band left the other band's two-minute
+# window open. Only interfaces with the push button on and no wps_independent of
+# their own are touched, so a value the user chose stays.
+
+changed=
+for s in $(uci -q show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do
+	[ "$(uci -q get "wireless.$s.wps_pushbutton")" = 1 ] || continue
+	[ -n "$(uci -q get "wireless.$s.wps_independent")" ] && continue
+	uci -q set "wireless.$s.wps_independent=0"
+	changed=1
+done
+[ -n "$changed" ] && uci -q commit wireless
+
+exit 0

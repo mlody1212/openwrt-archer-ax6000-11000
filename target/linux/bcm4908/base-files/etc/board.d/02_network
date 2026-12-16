@@ -11,8 +11,65 @@ bcm4908_setup_interfaces()
 	asus,gt-ac5300)
 		ucidef_set_interface_lan "lan1 lan2 lan5 lan6 sw"
 		;;
+	tplink,archer-ax6000-v1|\
+	tplink,archer-ax11000-v1)
+		# WAN build: LAN1-4 (SF2) + 2.5G WAN (54991E on port 7). The AX11000 v1 has the
+		# same switch and WAN wiring (stock board table 94908TP_AX11000 = the AX6000 v1 one).
+		#
+		# LAN5-8 (the cascaded 53134) are given up for now: the crossbar can route
+		# either the serdes (WAN) or the RGMII trunk to the Runner, not both, so
+		# having the WAN costs us those four ports until #47 lands.
+		#
+		# The LAN 5-8 build (#132, its device tree names the model "... (LAN 5-8)")
+		# takes the other side: SF2 port 7 is the RGMII trunk "sw" to the 53134
+		# (sockets 5-8, set up by /etc/init.d/bcm53134) and there is no 2.5G WAN.
+		# The WAN moves to socket 1 = lan4 (the sockets count backwards), 1 Gb/s.
+		#
+		# The LAN 5-8 DSA build (#48, "... (LAN 5-8 DSA)") has the 53134 as a DSA
+		# switch of its own behind SF2 port 7 ("extsw", its conduit - not to be
+		# bridged), with sockets 5-8 as lan5..lan8. WAN on socket 1 as above.
+		case "$(cat /tmp/sysinfo/model 2>/dev/null)" in
+		*"(LAN 5-8 DSA)"*)
+			ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan5 lan6 lan7 lan8" "lan4"
+			;;
+		*"(LAN 5-8)"*)
+			ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 sw" "lan4"
+			;;
+		*)
+			ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "wan"
+			;;
+		esac
+		;;
 	*)
 		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "wan"
+		;;
+	esac
+}
+
+bcm4908_setup_macs()
+{
+	local board="$1"
+	local base_mac
+
+	case "$board" in
+	tplink,archer-ax6000-v1|\
+	tplink,archer-ax11000-v1)
+		# Per-device base MAC: on the AX6000 the Broadcom WLAN NVRAM partition
+		# while it still holds one, else TP-Link's default-mac in tp_data
+		# (read-only). The NVRAM partition can come back erased (all 0xff, seen
+		# on 2026-09-26 after several CFE recoveries); the AX11000 has none (its
+		# WLAN NVRAM lives in the JFFS2 "data" partition). With neither source
+		# the MAC is random on every boot and the ISP sees a new device each time.
+		[ "$board" = "tplink,archer-ax6000-v1" ] &&
+			base_mac=$(mtd_get_mac_ascii wlan_nvram et0macaddr)
+		if [ -z "$base_mac" ]; then
+			. /lib/ax6000/tp-data.sh
+			base_mac=$(macaddr_canonicalize "$(tp_data_get mac)")
+		fi
+		[ -n "$base_mac" ] && {
+			ucidef_set_interface_macaddr "lan" "$base_mac"
+			ucidef_set_interface_macaddr "wan" "$(macaddr_add "$base_mac" 1)"
+		}
 		;;
 	esac
 }
@@ -20,6 +77,7 @@ bcm4908_setup_interfaces()
 board_config_update
 board=$(board_name)
 bcm4908_setup_interfaces "$board"
+bcm4908_setup_macs "$board"
 board_config_flush
 
 exit 0

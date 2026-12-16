@@ -1,0 +1,170 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+# temp-info — JSON temperature snapshot for LuCI (and CLI use).
+#   { "cpu": { "c":51.5, "max":117.3, "crit":131.9 },
+#     "wifi": [ {"name":"5 GHz","phy":"phy0","c":58.2},
+#               {"name":"2.4 GHz","phy":"phy1","c":54.7} ],
+#     "wan": {"name":"BCM54991E","c":50.0} }
+# CPU (SoC) temp comes from the bcm4908_pvtmon hwmon (direct-register PVTMON).
+# WiFi radios (BCM43684) come from the "wifi_temp" sysfs attribute added by
+# kernel patch 717 (task #61), which reads the phy_tempsense iovar.
+
+mc_to_c() {	# milli-C -> C with one decimal, else "null"
+	case "$1" in
+		''|*[!0-9-]*) echo null; return ;;
+	esac
+	echo "$(( $1 / 1000 )).$(( ($1 % 1000) / 100 ))"
+}
+
+CPU_C=null; CPU_MAX=null; CPU_CRIT=null
+for h in /sys/class/hwmon/hwmon*; do
+	[ "$(cat "$h/name" 2>/dev/null)" = "bcm4908_pvtmon" ] || continue
+	CPU_C="$(mc_to_c "$(cat "$h/temp1_input" 2>/dev/null)")"
+	CPU_MAX="$(mc_to_c "$(cat "$h/temp1_max" 2>/dev/null)")"
+	CPU_CRIT="$(mc_to_c "$(cat "$h/temp1_crit" 2>/dev/null)")"
+	break
+done
+
+# WiFi radios (task #61). Kernel patch 717 adds a "wifi_temp" attribute on each
+# BCM43684's bus device, reading the firmware's phy_tempsense iovar; it is in
+# millidegrees like every other thermal file, so mc_to_c() applies unchanged.
+#
+# The attribute returns an error while the bus is down (the read is refused
+# rather than risking the firmware handshake), so `cat` failing here is normal
+# during boot and that radio is simply skipped.
+#
+# The band is not in sysfs, and "phy0"/"phy1" tells a user nothing - which of the
+# two is 2.4 GHz is not even stable across boards. So map the phy back to its uci
+# radio through the PCI address, exactly the way /lib/ax6000/wifi-config.sh does
+# it, and label the reading with the band. Falls back to the raw phy name if the
+# radio is not in the config.
+
+phy_radio() {	# phy name -> its uci radio, or nothing
+	local pci r p
+	pci="$(readlink -f "/sys/class/ieee80211/$1/device" 2>/dev/null)"
+	pci="${pci##*/}"
+	[ -n "$pci" ] || return 0
+	for r in $(uci -q show wireless 2>/dev/null |
+		   sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'); do
+		p="$(uci -q get "wireless.$r.path")"
+		[ "${p##*/}" = "$pci" ] && { echo "$r"; return 0; }
+	done
+}
+
+phy_label() {	# phy name -> "2.4 GHz" / "5 GHz" / the phy name itself
+	local r
+	r="$(phy_radio "$1")"
+	case "$([ -n "$r" ] && uci -q get "wireless.$r.band")" in
+		2g) echo "2.4 GHz" ;;
+		5g) echo "5 GHz" ;;
+		6g) echo "6 GHz" ;;
+		*)  echo "$1" ;;
+	esac
+}
+
+# phy_tempsense answers only while the radio is up. With no AP on it the firmware
+# keeps the radio down to save power (the "mpc" iovar) and the read fails with
+# BCME_NOTUP, so with Wi-Fi off there would be nothing to show. Then wake the radio
+# for a second: mpc off + WLC_UP, read, WLC_DOWN + mpc on. At most once a minute, and
+# only when asked: this script runs for the page.
+WAKE=/tmp/temp-info.wifi
+WAKE_AGE=60
+WLC_UP=2
+WLC_DOWN=3
+
+phy_netdev() { ls "/sys/class/ieee80211/$1/device/net" 2>/dev/null; }
+
+# A radio in use, or about to be, is never touched: not right after boot, nothing
+# enabled on it in uci, and only the driver's own interface, down.
+phy_may_wake() {
+	local phy="$1" r i n
+
+	[ "$(cut -d. -f1 /proc/uptime)" -ge 120 ] || return 1
+	r="$(phy_radio "$phy")"
+	[ -n "$r" ] || return 1
+	if [ "$(uci -q get "wireless.$r.disabled")" != 1 ]; then
+		for i in $(uci -q show wireless |
+			   sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p'); do
+			[ "$(uci -q get "wireless.$i.device")" = "$r" ] || continue
+			[ "$(uci -q get "wireless.$i.disabled")" = 1 ] || return 1
+		done
+	fi
+	n="$(phy_netdev "$phy")"
+	[ "$(echo "$n" | wc -w)" = 1 ] || return 1
+	[ $(( $(cat "/sys/class/net/$n/flags") & 1 )) -eq 0 ]
+}
+
+wifi_sleep() {	# phys: back to how they were, unless one has come into use meanwhile
+	local p n
+
+	for p in "$@"; do
+		phy_may_wake "$p" || continue
+		n="$(phy_netdev "$p")"
+		brcm-iovar "$n" setioctl "$WLC_DOWN" 1 >/dev/null 2>&1
+		brcm-iovar "$n" setint mpc 1 >/dev/null 2>&1
+	done
+}
+
+wifi_wake() {	# phys: fresh "phy millidegrees" lines in $WAKE
+	local now then p
+
+	command -v brcm-iovar >/dev/null 2>&1 || return 0
+	now="$(cut -d. -f1 /proc/uptime)"
+	then="$(cat "$WAKE.stamp" 2>/dev/null)"
+	[ -n "$then" ] && [ $(( now - then )) -lt "$WAKE_AGE" ] && return 0
+	echo "$now" > "$WAKE.stamp"
+
+	trap 'wifi_sleep $*; exit 1' INT TERM
+	for p in "$@"; do
+		brcm-iovar "$(phy_netdev "$p")" setint mpc 0 >/dev/null 2>&1
+		brcm-iovar "$(phy_netdev "$p")" setioctl "$WLC_UP" 1 >/dev/null 2>&1
+	done
+	sleep 1
+	for p in "$@"; do
+		echo "$p $(cat "/sys/class/ieee80211/$p/device/wifi_temp" 2>/dev/null)"
+	done > "$WAKE.new"
+	wifi_sleep "$@"
+	trap - INT TERM
+	mv "$WAKE.new" "$WAKE"
+}
+
+WIFI=""
+ASLEEP=""
+for p in /sys/class/ieee80211/phy*; do
+	[ -e "$p/device/wifi_temp" ] || continue
+	phy="${p##*/}"
+	v="$(cat "$p/device/wifi_temp" 2>&1)"
+	t="$(mc_to_c "$v")"
+	if [ "$t" = null ]; then
+		case "$v" in
+		*"No such device"*) ;;
+		*) phy_may_wake "$phy" && ASLEEP="$ASLEEP $phy" ;;
+		esac
+		continue
+	fi
+	WIFI="$WIFI${WIFI:+,}{\"name\":\"$(phy_label "$phy")\",\"phy\":\"$phy\",\"c\":$t}"
+done
+if [ -n "$ASLEEP" ]; then
+	wifi_wake $ASLEEP
+	for phy in $ASLEEP; do
+		t="$(mc_to_c "$(sed -n "s/^$phy //p" "$WAKE" 2>/dev/null)")"
+		[ "$t" = null ] && continue
+		WIFI="$WIFI${WIFI:+,}{\"name\":\"$(phy_label "$phy")\",\"phy\":\"$phy\",\"c\":$t,\"asleep\":true}"
+	done
+fi
+WIFI="[$WIFI]"
+
+# WAN PHY (BCM54991E, 2.5G): "wan_temp" on its mdio device, added by kernel
+# patch 743 (task #122). Millidegrees again; the read is refused while the PHY
+# firmware is not running, and then "wan" stays null.
+WAN=null
+for f in /sys/bus/mdio_bus/devices/*/wan_temp; do
+	[ -r "$f" ] || continue
+	t="$(mc_to_c "$(cat "$f" 2>/dev/null)")"
+	[ "$t" = null ] || WAN="{\"name\":\"BCM54991E\",\"c\":$t}"
+	break
+done
+
+printf '{"cpu":{"c":%s,"max":%s,"crit":%s},"wifi":%s,"wan":%s}\n' \
+	"$CPU_C" "$CPU_MAX" "$CPU_CRIT" "$WIFI" "$WAN"

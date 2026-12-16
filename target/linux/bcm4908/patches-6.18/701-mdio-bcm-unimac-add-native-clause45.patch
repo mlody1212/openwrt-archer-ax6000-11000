@@ -1,0 +1,122 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sun, 29 Jun 2026 00:00:00 +0000
+Subject: [PATCH] net: mdio: mdio-bcm-unimac: add native Clause-45 support
+
+The BCM4908 SF2 unimac MDIO controller can drive Clause-45 by clearing
+MDIO_CFG bit0 and using the C45 op-codes in the CMD register. Without
+this, mdiobus_c45_read/write return -EOPNOTSUPP and the C45-only
+BCM54991E 2.5G WAN PHY is completely unreachable.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/mdio/mdio-bcm-unimac.c
++++ b/drivers/net/mdio/mdio-bcm-unimac.c
+@@ -151,6 +151,99 @@ static int unimac_mdio_write(struct mii_bus *bus, int phy_id,
+ 	return ret;
+ }
+ 
++/* Native Clause 45. The controller selects C22/C45 via MDIO_CFG bit0
++ * (MDIO_C22 set = C22, clear = C45). CMD op field (bits 27:26) uses the IEEE
++ * C45 op-codes: address=0, write=1, read=3. A C45 access is two transactions
++ * (address cycle then data cycle). C22 is restored afterwards so the
++ * (unmodified) C22 LAN-PHY accessors keep working. */
++#define MDIO_C45_ADDR	(0 << 26)
++#define MDIO_C45_WRITE	(1 << 26)
++#define MDIO_C45_READ	(3 << 26)
++
++static void unimac_mdio_set_c45(struct unimac_mdio_priv *priv, bool c45)
++{
++	u32 reg = unimac_mdio_readl(priv, MDIO_CFG);
++
++	if (c45)
++		reg &= ~MDIO_C22;
++	else
++		reg |= MDIO_C22;
++	unimac_mdio_writel(priv, reg, MDIO_CFG);
++}
++
++static int unimac_mdio_read_c45(struct mii_bus *bus, int phy_id, int devad,
++				int reg)
++{
++	struct unimac_mdio_priv *priv = bus->priv;
++	int ret;
++	u32 cmd;
++
++	ret = clk_prepare_enable(priv->clk);
++	if (ret)
++		return ret;
++
++	unimac_mdio_set_c45(priv, true);
++
++	cmd = MDIO_C45_ADDR | (phy_id << MDIO_PMD_SHIFT) |
++	      (devad << MDIO_REG_SHIFT) | (reg & 0xffff);
++	unimac_mdio_writel(priv, cmd, MDIO_CMD);
++	unimac_mdio_start(priv);
++	ret = priv->wait_func(priv->wait_func_data);
++	if (ret)
++		goto out;
++
++	cmd = MDIO_C45_READ | (phy_id << MDIO_PMD_SHIFT) |
++	      (devad << MDIO_REG_SHIFT);
++	unimac_mdio_writel(priv, cmd, MDIO_CMD);
++	unimac_mdio_start(priv);
++	ret = priv->wait_func(priv->wait_func_data);
++	if (ret)
++		goto out;
++
++	cmd = unimac_mdio_readl(priv, MDIO_CMD);
++	/* Do NOT treat MDIO_READ_FAIL as fatal for C45: the BCM54991E does not
++	 * drive turn-around the way the C22 fail-detector expects, so the bit is
++	 * set spuriously even on good reads (same class of issue the C22 path
++	 * works around via phy_ignore_ta_mask). The data in [15:0] is valid. */
++	ret = cmd & 0xffff;
++out:
++	unimac_mdio_set_c45(priv, false);
++	clk_disable_unprepare(priv->clk);
++	return ret;
++}
++
++static int unimac_mdio_write_c45(struct mii_bus *bus, int phy_id, int devad,
++				 int reg, u16 val)
++{
++	struct unimac_mdio_priv *priv = bus->priv;
++	int ret;
++	u32 cmd;
++
++	ret = clk_prepare_enable(priv->clk);
++	if (ret)
++		return ret;
++
++	unimac_mdio_set_c45(priv, true);
++
++	cmd = MDIO_C45_ADDR | (phy_id << MDIO_PMD_SHIFT) |
++	      (devad << MDIO_REG_SHIFT) | (reg & 0xffff);
++	unimac_mdio_writel(priv, cmd, MDIO_CMD);
++	unimac_mdio_start(priv);
++	ret = priv->wait_func(priv->wait_func_data);
++	if (ret)
++		goto out;
++
++	cmd = MDIO_C45_WRITE | (phy_id << MDIO_PMD_SHIFT) |
++	      (devad << MDIO_REG_SHIFT) | (0xffff & val);
++	unimac_mdio_writel(priv, cmd, MDIO_CMD);
++	unimac_mdio_start(priv);
++	ret = priv->wait_func(priv->wait_func_data);
++out:
++	unimac_mdio_set_c45(priv, false);
++	clk_disable_unprepare(priv->clk);
++	return ret;
++}
++
+ /* Workaround for integrated BCM7xxx Gigabit PHYs which have a problem with
+  * their internal MDIO management controller making them fail to successfully
+  * be read from or written to for the first transaction.  We insert a dummy
+@@ -292,6 +385,8 @@ static int unimac_mdio_probe(struct platform_device *pdev)
+ 	bus->parent = &pdev->dev;
+ 	bus->read = unimac_mdio_read;
+ 	bus->write = unimac_mdio_write;
++	bus->read_c45 = unimac_mdio_read_c45;
++	bus->write_c45 = unimac_mdio_write_c45;
+ 	bus->reset = unimac_mdio_reset;
+ 	snprintf(bus->id, MII_BUS_ID_SIZE, "%s-%d", pdev->name, pdev->id);
+ 

@@ -1,0 +1,42 @@
+From acd017c2d4b791ac3bec3175274f294c4663a1ec Mon Sep 17 00:00:00 2001
+From: Kordian Chmielewski <kudzo51@gmail.com>
+Date: Wed, 2 Dec 2026 10:58:35 +0100
+Subject: [PATCH] net: dsa: bcm_sf2: don't warn when BCM4908 port 7 is not used
+
+bcm_sf2_crossbar_setup() connects port 7 of the BCM4908 switch to the
+internal GPHY4 or to the RGMII pins, depending on the port's mode, and
+warns "Invalid port mode" otherwise. A device tree that does not use
+port 7, such as bcm94908.dts, leaves that mode at PHY_INTERFACE_MODE_NA,
+so bcm_sf2_crossbar_setup() hits the WARN on every call, from
+bcm_sf2_sw_probe() and from bcm_sf2_sw_resume(), although nothing is
+wrong.
+
+Return before setting up the port 7 route when port 7 has no mode. The
+function did not write the register in that case before either, so
+only the warning goes away. A port 7 node without a valid phy-mode is
+treated the same way. A port 7 with a mode that the crossbar code does
+not handle still warns.
+
+Fixes: a9349f08ec6c ("net: dsa: bcm_sf2: setup BCM4908 internal crossbar")
+Cc: stable+noautosel@kernel.org # warning suppression only
+Signed-off-by: Kordian Chmielewski <kudzo51@gmail.com>
+Reviewed-by: Florian Fainelli <florian.fainelli@broadcom.com>
+Link: https://patch.msgid.link/20261202095743.157195-1-kudzo51@gmail.com
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+---
+ drivers/net/dsa/bcm_sf2.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+--- a/drivers/net/dsa/bcm_sf2.c
++++ b/drivers/net/dsa/bcm_sf2.c
+@@ -521,6 +521,10 @@ static void bcm_sf2_crossbar_setup(struc
+ 	reg = reg_readl(priv, REG_CROSSBAR);
+ 	switch (priv->type) {
+ 	case BCM4908_DEVICE_ID:
++		/* Nothing to route when the device tree does not use port 7 */
++		if (priv->port_sts[7].mode == PHY_INTERFACE_MODE_NA)
++			return;
++
+ 		shift = CROSSBAR_BCM4908_INT_P7 * priv->num_crossbar_ext_bits;
+ 		reg &= ~(mask << shift);
+ 		if (phy_interface_mode_is_8023z(priv->port_sts[7].mode) ||

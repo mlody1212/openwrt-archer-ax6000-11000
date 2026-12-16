@@ -1,0 +1,14 @@
+{
+	"admin/network/wifiband": {
+		"title": "WiFi band pinning",
+		"order": 17,
+		"action": {
+			"type": "view",
+			"path": "wifiband"
+		},
+		"depends": {
+			"acl": [ "luci-app-wifiband" ],
+			"uci": { "wifiband": true }
+		}
+	}
+}

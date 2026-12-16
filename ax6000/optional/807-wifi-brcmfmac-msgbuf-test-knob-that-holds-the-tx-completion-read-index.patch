@@ -1,0 +1,149 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: msgbuf: test knob that holds the TX completion read index
+
+To reproduce the stall that 806 handles, txcpl_hold_test keeps the read
+index of the TX completion ring from the dongle: 10 * N + 1 for phyN until
+the stall check publishes it again, 10 * N + 2 also through that
+publication, 10 * N + 3 for good so that giving up takes its normal way,
+and 10 * N + 9 publishes it. msgbuf_stats shows when the index is kept
+back. Off by default.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/commonring.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/commonring.c
+@@ -244,6 +244,8 @@ int brcmf_commonring_read_complete(struc
+ 	 * back to the dongle.
+ 	 */
+ 	dma_mb();
++	if (unlikely(commonring->hold_rptr))
++		return 0;
+ 	if (commonring->cr_write_rptr)
+ 		return commonring->cr_write_rptr(commonring->cr_ctx);
+ 
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/commonring.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/commonring.h
+@@ -27,6 +27,8 @@ struct brcmf_commonring {
+ 	unsigned long flags;
+ 	bool inited;
+ 	bool was_full;
++	/* test: keep the read index from the dongle, see txcpl_hold_test */
++	u8 hold_rptr;
+ 
+ 	atomic_t outstanding_tx;
+ };
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -158,6 +158,18 @@ MODULE_PARM_DESC(txcpl_stall_reset,
+ #define BRCMF_TXCPL_STALL_MIN_OUT	16
+ #define BRCMF_TXCPL_RESET_MIN_OUT	64
+ 
++/* Test, for phyN: 10 * N + 1 keeps the read index of the TX completion ring
++ * from the dongle from the next poll on, until the stall check publishes it
++ * again; 10 * N + 2 also keeps that publication back (and publishes when
++ * giving up without a restart); 10 * N + 3 keeps it back for good, so that
++ * giving up takes its normal way; 10 * N + 9 publishes it now and ends the
++ * test. Cleared once taken.
++ */
++static uint brcmf_txcpl_hold_test;
++module_param_named(txcpl_hold_test, brcmf_txcpl_hold_test, uint, 0644);
++MODULE_PARM_DESC(txcpl_hold_test,
++		 "Test for phyN: 10*N+1 keep the TX completion read index until the stall check, +2 also through its first publication, +3 for good, +9 publish it now");
++
+ static bool brcmf_drop_unassoc = true;
+ module_param_named(drop_unassoc, brcmf_drop_unassoc, bool, 0644);
+ MODULE_PARM_DESC(drop_unassoc,
+@@ -2371,6 +2383,7 @@ static u32 brcmf_msgbuf_tx_frames_out(st
+ 
+ static void brcmf_msgbuf_txcpl_publish(struct brcmf_commonring *cr)
+ {
++	cr->hold_rptr = 0;
+ 	dma_mb();
+ 	if (cr->cr_write_rptr)
+ 		cr->cr_write_rptr(cr->cr_ctx);
+@@ -2464,7 +2477,13 @@ static void brcmf_msgbuf_txcpl_stall_che
+ 		wiphy_err(wiphy, "still no TX completion %u ms after the stall was found, %u frames out (completion ring rp %u wp %u): publishing the read index again\n",
+ 			  jiffies_to_msecs(jiffies - msgbuf->txcpl_found),
+ 			  out, cr->r_ptr, cr->w_ptr);
+-		brcmf_msgbuf_txcpl_publish(cr);
++		if (cr->hold_rptr >= 2) {
++			if (cr->hold_rptr == 2)
++				cr->hold_rptr = 1;
++			wiphy_warn(wiphy, "TEST: this publication is kept back too\n");
++		} else {
++			brcmf_msgbuf_txcpl_publish(cr);
++		}
+ 		msgbuf->txcpl_step = 2;
+ 		msgbuf->txcpl_since = jiffies;
+ 		break;
+@@ -2482,6 +2501,12 @@ static void brcmf_msgbuf_txcpl_stall_che
+ 			brcmf_fw_crashed(msgbuf->drvr->bus_if->dev);
+ 			break;
+ 		}
++		if (cr->hold_rptr && cr->hold_rptr != 3) {
++			/* a test must not leave the radio dead */
++			wiphy_warn(wiphy, "TEST: publishing the read index now\n");
++			brcmf_msgbuf_txcpl_publish(cr);
++			break;
++		}
+ 		WRITE_ONCE(msgbuf->txcpl_dead, true);
+ 		n = 0;
+ 		freed = 0;
+@@ -2523,6 +2548,29 @@ static void brcmf_msgbuf_txcpl_stall_che
+ 	}
+ }
+ 
++/* Test, see brcmf_txcpl_hold_test */
++static void brcmf_msgbuf_txcpl_hold_test(struct brcmf_msgbuf *msgbuf)
++{
++	struct brcmf_commonring *cr =
++		msgbuf->commonrings[BRCMF_D2H_MSGRING_TX_COMPLETE];
++	uint v = READ_ONCE(brcmf_txcpl_hold_test);
++	char name[16];
++
++	snprintf(name, sizeof(name), "phy%u", v / 10);
++	if (!(v % 10) || strcmp(name, wiphy_name(msgbuf->drvr->wiphy)))
++		return;
++	WRITE_ONCE(brcmf_txcpl_hold_test, 0);
++	if (v % 10 == 9) {
++		wiphy_warn(msgbuf->drvr->wiphy, "TEST: publishing the TX completion read index (rp %u wp %u), end of the test\n",
++			   cr->r_ptr, cr->w_ptr);
++		brcmf_msgbuf_txcpl_publish(cr);
++		return;
++	}
++	cr->hold_rptr = min(v % 10, 3U);
++	wiphy_warn(msgbuf->drvr->wiphy, "TEST: keeping the TX completion read index from the dongle (%u), completion ring rp %u wp %u\n",
++		   cr->hold_rptr, cr->r_ptr, cr->w_ptr);
++}
++
+ int brcmf_proto_msgbuf_rx_trigger(struct device *dev)
+ {
+ 	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
+@@ -2550,6 +2598,9 @@ int brcmf_proto_msgbuf_rx_trigger(struct
+ 		return 0;
+ 	msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
+ 
++	if (unlikely(READ_ONCE(brcmf_txcpl_hold_test)))
++		brcmf_msgbuf_txcpl_hold_test(msgbuf);
++
+ 	buf = msgbuf->commonrings[BRCMF_D2H_MSGRING_RX_COMPLETE];
+ 	done += brcmf_msgbuf_process_rx(msgbuf, buf, BRCMF_D2H_MSGRING_RX_COMPLETE);
+ 	buf = msgbuf->commonrings[BRCMF_D2H_MSGRING_TX_COMPLETE];
+@@ -2765,13 +2816,15 @@ static int brcmf_msgbuf_stats_read(struc
+ 		   msgbuf->tx_reclaimed, brcmf_tx_orphan_ms);
+ 	seq_printf(seq, "tx_after_reclaim: %llu (completions that came after that)\n",
+ 		   msgbuf->tx_after_reclaim);
+-	seq_printf(seq, "txcpl_stalls:  %llu   (frames out, no TX completion for txcpl_stall_ms %u): %llu ended by themselves, %llu after the read index was published again, %llu firmware restarts, %llu flowrings deleted, %llu frames dropped%s (txcpl_stall_reset %d)\n",
++	seq_printf(seq, "txcpl_stalls:  %llu   (frames out, no TX completion for txcpl_stall_ms %u): %llu ended by themselves, %llu after the read index was published again, %llu firmware restarts, %llu flowrings deleted, %llu frames dropped%s (txcpl_stall_reset %d)%s\n",
+ 		   msgbuf->txcpl_stalls, brcmf_txcpl_stall_ms,
+ 		   msgbuf->txcpl_ended_alone, msgbuf->txcpl_ended_index,
+ 		   msgbuf->txcpl_restarts, msgbuf->txcpl_deletes,
+ 		   msgbuf->tx_dead_drops,
+ 		   msgbuf->txcpl_dead ? " (dropping now)" : "",
+-		   brcmf_txcpl_stall_reset);
++		   brcmf_txcpl_stall_reset,
++		   msgbuf->commonrings[BRCMF_D2H_MSGRING_TX_COMPLETE]->hold_rptr ?
++		   ", TEST: read index kept back" : "");
+ 
+ 	seq_printf(seq, "\nh2d_flowrings: depth %u\n",
+ 		   BRCMF_H2D_TXFLOWRING_MAX_ITEM);

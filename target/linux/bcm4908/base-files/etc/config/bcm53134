@@ -1,0 +1,96 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# External BCM53134 switch (LAN5-LAN8), flat "DUMB" model by default.
+#
+# The 53134 sits behind SF2 port 7 on an RGMII trunk exposed as "sw". Per-port DSA
+# is not possible here - the brcm tag has no device field, so port ids from the
+# cascaded chip alias the SF2 ones - therefore the chip is driven outside DSA:
+# /etc/init.d/bcm53134 programs it directly over mdio (pseudo-PHY 0x1e). This file
+# adds a modest "smart" layer on top: per-port VLAN/enable, applied with
+# `/etc/init.d/bcm53134 reload`, no reboot needed.
+#
+# 53134 port map:  dev0=LAN5  dev1=LAN6  dev2=LAN7  dev3=LAN8   (uplink/IMP = dev8)
+#
+# --- Turning on per-port VLANs ("smart") --------------------------------------
+#   1) uci set bcm53134.globals.vlan=1
+#   2) Give each port a pvid. Ports sharing a pvid share an L2 domain; different
+#      pvids isolate them:
+#        uci set bcm53134.@port[0].pvid=10      # LAN5 -> VLAN 10, its own network
+#   3) uci commit bcm53134 ; /etc/init.d/bcm53134 reload
+#   4) On the OpenWrt side: the native VLAN (1 by default) leaves the trunk
+#      UNTAGGED, so "sw" stays in br-lan unchanged. Every other VLAN leaves it
+#      TAGGED - create an sw.<vid> subinterface and put it in its own network:
+#        uci set network.guest=interface; uci set network.guest.proto=static
+#        uci set network.guest.device=sw.10 ; uci set network.guest.ipaddr=10.0.10.1
+#        uci set network.guest.netmask=255.255.255.0 ; uci commit network ; reload_config
+#   Back to flat: uci set bcm53134.globals.vlan=0 ; reload.
+#
+# A port can also carry VLANs with their tag kept, as a trunk to an AP or a second switch:
+#        uci add_list bcm53134.@port[0].tagged=20
+#      Its pvid stays the untagged VLAN of that port. Frames with a tag the port is not a
+#      member of are dropped only with filter='1'.
+#
+# --- Limits and isolation of a port (with or without VLANs) ---------------------
+#        uci set bcm53134.@port[0].storm=10      # incoming broadcast, unknown multicast and
+#                                                # unknown unicast above 10 Mb/s are dropped
+#        uci set bcm53134.@port[0].rate_in=100   # everything coming in above 100 Mb/s is dropped
+#        uci set bcm53134.@port[0].rate_out=100  # everything going out is queued to 100 Mb/s
+#        uci set bcm53134.@port[0].protected=1   # protected ports do not reach each other,
+#                                                # only the other ports and the uplink
+#   Rates are 1..1000 Mb/s, empty = no limit. TCP keeps close to rate_out, but rate_in only
+#   drops: it can stay below the limit at low and middle rates.
+#
+# vlan='0' is the default because it behaves IDENTICALLY to the plain DUMB setup
+# that is known to work (one L2 domain, "sw" untagged) - a fresh flash should
+# never come up in a configuration that has not been proven on hardware.
+
+config globals 'globals'
+	option enabled '1'      # 0 = leave the chip alone; 1 = apply this configuration
+	option vlan '0'         # 0 = flat, all of LAN5-8 in one L2 domain; 1 = per-port 802.1Q
+	option native '1'       # VLAN left untagged on the uplink - usually the main LAN
+	option filter '0'       # 0 = no hard drop on a VID violation (membership already
+	                        #     isolates); 1 = full 802.1Q ingress filtering
+
+	# --- Port mirroring (management page 0x02) --------------------------------
+	# mirror_to      : 53134 port that receives the copies (0..3, i.e. LAN8..LAN5
+	#                  on the case - see docs/PORTY-MAPOWANIE.md), or empty/off.
+	# mirror_ingress : bitmask of ports whose INCOMING traffic is copied
+	# mirror_egress  : bitmask of ports whose OUTGOING traffic is copied
+	#                  bit0=port0 .. bit3=port3, bit8=uplink. e.g. 0x03 = ports 0+1.
+	#
+	# Checked through the Runner for the egress mask; the ingress mask has not been.
+	# In the WAN build without the Runner the 53134 has no path to the CPU.
+	option mirror_to ''
+	option mirror_ingress '0'
+	option mirror_egress '0'
+
+	# --- Jumbo frames (page 0x40) ---------------------------------------------
+	# Applies to all four downstream ports AND the uplink together - enabling it
+	# on one side only means frames accepted here and dropped there.
+	# Size range 1518..9724; anything outside is clamped.
+	option jumbo '0'
+	option jumbo_size '9000'
+
+config port
+	option name 'lan5'
+	option dev '0'
+	option enabled '1'
+	option pvid '1'
+
+config port
+	option name 'lan6'
+	option dev '1'
+	option enabled '1'
+	option pvid '1'
+
+config port
+	option name 'lan7'
+	option dev '2'
+	option enabled '1'
+	option pvid '1'
+
+config port
+	option name 'lan8'
+	option dev '3'
+	option enabled '1'
+	option pvid '1'

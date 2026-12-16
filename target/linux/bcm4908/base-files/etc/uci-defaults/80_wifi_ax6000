@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# Wireless defaults for the Archer AX6000 - see /lib/ax6000/wifi-config.sh for the
+# actual logic and the reasoning behind the channel/width choices.
+#
+# This only covers the case where a wireless config already exists by the time
+# uci-defaults runs. On a fresh flash the phys are not registered yet (brcmfmac
+# brings them up ~65 s into boot), so the shared script exits without doing
+# anything and /etc/hotplug.d/ieee80211/20-ax6000-wifi picks it up instead.
+#
+# Always returns 0: returning non-zero would keep this script around to be retried
+# on the NEXT boot, which is exactly the bug that left WiFi dead after a clean
+# `sysupgrade -n` until somebody rebooted by hand (task #67).
+
+[ -x /lib/ax6000/wifi-config.sh ] && /lib/ax6000/wifi-config.sh
+
+exit 0

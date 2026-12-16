@@ -1,0 +1,313 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# 802.11k neighbor reports for the Archer AX6000 (task #131, patch 753).
+#
+#   ax6000-rrm status     RM capabilities and firmware neighbor list of each BSS
+#   ax6000-rrm sync       bring the firmware neighbor lists up to date, once
+#   ax6000-rrm daemon     the same every 30 s (/etc/init.d/ax6000-rrm)
+#
+# With 802.11k on (uci wireless.<iface>.ieee80211k=1) hostapd offers neighbor
+# reports, and patch 753 passes its RM Enabled Capabilities on to the firmware,
+# which then advertises 802.11k and answers the clients' Neighbor Report
+# requests itself - from a neighbor list of its own that stays empty until
+# somebody fills it. This fills it: each BSS gets our BSSes with the same SSID
+# on the other radio (with Smart Connect the main network on 2.4 and 5 GHz),
+# through the firmware iovars rrm_nbr_add_nbr / rrm_nbr_del_nbr (brcm-iovar).
+# The lists follow channel changes (Zero-Wait DFS widening to 160 MHz, a radar
+# move) and BSS restarts. In a mesh (#101) they also get the access points of
+# the other nodes that usteer writes into hostapd's own list (rrm_nr_set):
+# with the firmware answering the requests, that list alone reaches nobody.
+#
+# Only BSSes that offer neighbor reports are touched and described: hostapd's
+# rrm_nr_get_own switches neighbor reports on where they are off (see
+# ax6000-btm), but changes nothing where they are on.
+
+IOVAR=${IOVAR:-/usr/sbin/brcm-iovar}
+STATE=/tmp/ax6000-rrm
+INTERVAL=30
+
+log() {
+	logger -t ax6000-rrm "$@"
+	echo "$@"
+}
+
+hostapd_ifaces() {
+	# "hostapd" and "hostapd-auth" are the daemon-wide objects, not BSSes.
+	ubus list 2>/dev/null | sed -n 's/^hostapd\.\(.*\)$/\1/p'
+}
+
+status_field() {
+	ubus call "hostapd.$1" get_status 2>/dev/null | jsonfilter -e "@.$2"
+}
+
+# iovar_hex <iface> <iovar> <length>: the value as one hex string, empty on error
+iovar_hex() {
+	"$IOVAR" "$1" get "$2" "$3" 2>/dev/null |
+		sed -n '/^[0-9a-f][0-9a-f]\( [0-9a-f][0-9a-f]\)*$/p' | tr -d ' \n'
+}
+
+# hex_at <hex> <byte offset> <bytes>
+hex_at() {
+	echo "$1" | cut -c$(($2 * 2 + 1))-$((($2 + $3) * 2))
+}
+
+# le16_at <hex> <byte offset>
+le16_at() {
+	local lo hi
+
+	lo=$(hex_at "$1" "$2" 1)
+	hi=$(hex_at "$1" $(($2 + 1)) 1)
+	[ -n "$lo" ] && [ -n "$hi" ] && echo $((0x$hi$lo))
+}
+
+mac_of() {
+	echo "$1" | sed 's/../&:/g; s/:$//'
+}
+
+# the BSS offers neighbor reports: RM Enabled Capabilities bit 1 in the firmware
+offers_nr() {
+	local b
+
+	b=$(hex_at "$(iovar_hex "$1" rrm 8)" 0 1)
+	[ -n "$b" ] && [ $((0x$b & 2)) -ne 0 ]
+}
+
+# Global operating class of a 20 MHz channel (802.11-2020 Annex E, table E-4),
+# as in ax6000-btm: hostapd gives the class of the whole 160 MHz channel (129),
+# whose channel set is centre frequencies, next to the primary channel.
+op_class20() {
+	if [ "$1" -le 13 ]; then echo 81
+	elif [ "$1" -le 48 ]; then echo 115
+	elif [ "$1" -le 64 ]; then echo 118
+	elif [ "$1" -le 144 ]; then echo 121
+	else echo 125
+	fi
+}
+
+# mk_elem <neighbor report hex> <ssid> <channel> <op class> <chanspec>:
+# nbr_rpt_elem_t of the firmware (wlioctl.h, version 1), 64 bytes as in the
+# 17.10.188 firmware branch (the older branch has 60, without the last four);
+# ELEM_SIZE may say 60. BSSID, BSSID Information and PHY type from the
+# neighbor report (Neighbor Report element body, 802.11-2020 9.4.2.36); the
+# chanspec as 2 bytes little endian hex.
+mk_elem() {
+	local nr="$1" sx sl
+
+	sx=$(printf '%s' "$2" | hexdump -v -e '/1 "%02x"')
+	sl=$((${#sx} / 2))
+	[ "$sl" -le 32 ] || return 1
+	sx=$(printf '%-64s' "$sx" | tr ' ' 0)
+
+	# version 1, element ID 52, length = size of the structure; addtype 0
+	# (static); SSID; chanspec; preference, flags, and in 64 bytes bss_params,
+	# tpe_psd, tbtt_len, tbtt_offset all 0
+	printf '0100000034%02x%s%s%02x%02x%s00%02x000000%s%s0000' \
+		"${ELEM_SIZE:-64}" "$(hex_at "$nr" 0 6)" "$(hex_at "$nr" 6 4)" \
+		"$4" "$3" "$(hex_at "$nr" 12 1)" "$sl" "$sx" "$5"
+	[ "${ELEM_SIZE:-64}" -eq 64 ] && printf '00000000'
+	echo
+}
+
+# nbr_elem <iface>: the element that describes our BSS <iface>: hostapd's own
+# neighbor report, the operating class of the 20 MHz primary channel, the
+# firmware's own chanspec
+nbr_elem() {
+	local own nr ssid ch cs
+
+	own=$(ubus call "hostapd.$1" rrm_nr_get_own 2>/dev/null) || return 1
+	nr=$(echo "$own" | jsonfilter -e '@.value[2]')
+	ssid=$(echo "$own" | jsonfilter -e '@.value[1]')
+	[ ${#nr} -ge 26 ] || return 1
+	ch=$(status_field "$1" channel)
+	[ -n "$ch" ] || return 1
+	cs=$(hex_at "$(iovar_hex "$1" chanspec 4)" 0 2)
+	[ ${#cs} -eq 4 ] || return 1
+	mk_elem "$nr" "$ssid" "$ch" "$(op_class20 "$ch")" "$cs"
+}
+
+# remote_elems <iface>: elements for the access points of other nodes, one
+# line "<element> <bssid>" each: the entries of hostapd's own neighbor list
+# of <iface> (usteer, #101) with its SSID that are none of our BSSes. Their
+# firmware is not at hand, so the chanspec is the 20 MHz one of the primary
+# channel (d11ac format: 0x1000 = 20 MHz, band 2.4 GHz 0, 5 GHz 0xc000, 6 GHz
+# 0x8000; 6 GHz by the operating class of the report, 131-137).
+remote_elems() {
+	local x="$1" list own ssid i nr es bssid ch oc v e
+
+	list=$(ubus call "hostapd.$x" rrm_nr_list 2>/dev/null) || return 0
+	own=$(for y in $(hostapd_ifaces); do status_field "$y" bssid; done |
+		tr -d : | tr 'A-F' 'a-f')
+	ssid=$(status_field "$x" ssid)
+	i=0
+	while nr=$(echo "$list" | jsonfilter -e "@.list[$i][2]" 2>/dev/null) && [ -n "$nr" ]; do
+		es=$(echo "$list" | jsonfilter -e "@.list[$i][1]" 2>/dev/null)
+		i=$((i + 1))
+		[ "$es" = "$ssid" ] && [ ${#nr} -ge 26 ] || continue
+		nr=$(echo "$nr" | tr 'A-F' 'a-f')
+		bssid=$(hex_at "$nr" 0 6)
+		echo "$own" | grep -qx "$bssid" && continue
+		oc=$((0x$(hex_at "$nr" 10 1)))
+		ch=$((0x$(hex_at "$nr" 11 1)))
+		if [ "$oc" -ge 131 ] && [ "$oc" -le 137 ]; then
+			v=$((0x9000 | ch)); oc=131
+		elif [ "$ch" -le 14 ]; then
+			v=$((0x1000 | ch)); oc=$(op_class20 "$ch")
+		else
+			v=$((0xd000 | ch)); oc=$(op_class20 "$ch")
+		fi
+		e=$(mk_elem "$nr" "$ssid" "$ch" "$oc" "$(printf '%02x%02x' $((v & 255)) $((v >> 8)))") ||
+			continue
+		echo "$e $(mac_of "$bssid")"
+	done
+}
+
+# fw_entries <iface>: the firmware's neighbor list, one element in hex per
+# line; fails when the list cannot be read. nbr_list_t as the 17.10.188
+# firmware fills it: version, count, fixed_length = the size of this header,
+# length = header and elements; the elements follow the header, their version
+# field left as it was in the buffer
+fw_entries() {
+	local h n hl len es i
+
+	h=$(iovar_hex "$1" rrm_nbr_list 2048)
+	n=$(le16_at "$h" 2) || return 1
+	hl=$(le16_at "$h" 4) || return 1
+	len=$(le16_at "$h" 6) || return 1
+	[ "$n" -eq 0 ] && return 0
+	es=$(((len - hl) / n))
+	[ "$hl" -ge 8 ] && [ "$es" -ge 24 ] && [ ${#h} -ge $((len * 2)) ] || return 1
+	i=0
+	while [ "$i" -lt "$n" ]; do
+		hex_at "$h" $((hl + i * es)) "$es"
+		i=$((i + 1))
+	done
+}
+
+# sync_bss <iface>: our BSSes with the same SSID on the other radio into the
+# neighbor list of <iface>; nothing is sent while the list is right
+sync_bss() {
+	local x="$1" ssid y e want have old b res
+
+	ssid=$(status_field "$x" ssid)
+	ELEM_SIZE=64
+	[ -f "$STATE/elem_size" ] && read -r ELEM_SIZE < "$STATE/elem_size"
+	want=""
+	for y in $(hostapd_ifaces); do
+		[ "$y" = "$x" ] && continue
+		[ "$(status_field "$y" phy)" = "$(status_field "$x" phy)" ] && continue
+		[ "$(status_field "$y" ssid)" = "$ssid" ] || continue
+		[ "$(status_field "$y" status)" = ENABLED ] || continue
+		offers_nr "$y" || continue
+		e=$(nbr_elem "$y") || continue
+		want="$want$e $y
+"
+	done
+	want="$want$(remote_elems "$x")"
+	want=$(printf '%s' "$want")
+
+	old=""
+	[ -f "$STATE/$x" ] && old=$(cat "$STATE/$x")
+	if have=$(fw_entries "$x"); then
+		have=$(echo "$have" | cut -c13-24 | sed '/^$/d' | sort)
+		[ "$have" = "$(echo "$want" | cut -c13-24 | sed '/^$/d' | sort)" ] &&
+			[ "$want" = "$old" ] && return 0
+	else
+		# the list cannot be read back: go by what was sent last time
+		[ "$want" = "$old" ] && return 0
+		have=$(echo "$old" | cut -c13-24 | sed '/^$/d')
+	fi
+
+	for b in $have; do
+		"$IOVAR" "$x" setbuf rrm_nbr_del_nbr "$b" >/dev/null 2>&1
+	done
+	res=$(echo "$want" | while read -r e y; do
+		[ -n "$e" ] || continue
+		if "$IOVAR" "$x" setbuf rrm_nbr_add_nbr "$e" >/dev/null 2>&1; then
+			printf ' %s' "$y"
+			continue
+		fi
+		# 60 bytes: the firmware branch before 17.10.188
+		e="$(hex_at "$e" 0 5)3c$(hex_at "$e" 6 54)"
+		if "$IOVAR" "$x" setbuf rrm_nbr_add_nbr "$e" >/dev/null 2>&1; then
+			echo 60 > "$STATE/elem_size"
+			printf ' %s' "$y"
+		else
+			printf ' %s(refused)' "$y"
+		fi
+	done)
+	echo "$want" > "$STATE/$x"
+	# a refusal is tried again every round, but told only once
+	[ "$res" = "$(cat "$STATE/$x.res" 2>/dev/null)" ] && return 0
+	echo "$res" > "$STATE/$x.res"
+	log "$x: neighbor list:${res:- (empty)}"
+}
+
+sync_all() {
+	local x
+
+	[ -x "$IOVAR" ] || { echo "$IOVAR is missing" >&2; return 1; }
+	mkdir -p "$STATE"
+	for x in $(hostapd_ifaces); do
+		[ "$(status_field "$x" status)" = ENABLED ] || continue
+		if offers_nr "$x"; then
+			sync_bss "$x"
+		else
+			rm -f "$STATE/$x" "$STATE/$x.res"
+		fi
+	done
+}
+
+show_status() {
+	local x caps b0 bits e
+
+	for x in $(hostapd_ifaces); do
+		caps=$(hex_at "$(iovar_hex "$x" rrm 8)" 0 5)
+		bits=""
+		b0=$(hex_at "$caps" 0 1)
+		if [ -n "$b0" ]; then
+			[ $((0x$b0 & 1)) -ne 0 ] && bits="$bits link"
+			[ $((0x$b0 & 2)) -ne 0 ] && bits="$bits neighbor-report"
+			[ $((0x$b0 & 16)) -ne 0 ] && bits="$bits beacon-passive"
+			[ $((0x$b0 & 32)) -ne 0 ] && bits="$bits beacon-active"
+			[ $((0x$b0 & 64)) -ne 0 ] && bits="$bits beacon-table"
+		fi
+		printf '%s (%s, channel %s): RM capabilities %s%s\n' "$x" \
+			"$(status_field "$x" ssid)" "$(status_field "$x" channel)" \
+			"${caps:-?}" "${bits:+ =$bits}"
+		printf '  neighbor reports sent by hostapd: %s\n' \
+			"$(status_field "$x" rrm.neighbor_report_tx)"
+		if e=$(fw_entries "$x"); then
+			[ -n "$e" ] || echo "  firmware neighbor list: empty"
+			echo "$e" | while read -r e; do
+				[ -n "$e" ] || continue
+				printf '  neighbor %s  op class %d  channel %d  PHY %d  chanspec 0x%s\n' \
+					"$(mac_of "$(hex_at "$e" 6 6)")" \
+					"0x$(hex_at "$e" 16 1)" "0x$(hex_at "$e" 17 1)" \
+					"0x$(hex_at "$e" 18 1)" \
+					"$(hex_at "$e" 57 1)$(hex_at "$e" 56 1)"
+			done
+		else
+			echo "  firmware neighbor list: not readable"
+		fi
+	done
+}
+
+case "$1" in
+status)
+	show_status
+	;;
+sync)
+	sync_all
+	;;
+daemon)
+	while :; do
+		sync_all
+		sleep "$INTERVAL"
+	done
+	;;
+*)
+	echo "usage: $0 {status|sync|daemon}" >&2
+	exit 1
+	;;
+esac

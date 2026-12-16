@@ -1,0 +1,14 @@
+{
+	"luci-app-guest": {
+		"description": "Grant access to the guest WiFi network settings",
+		"read": {
+			"uci": [ "wireless", "network", "dhcp", "firewall" ],
+			"file": {
+				"/usr/sbin/ax6000-guest": [ "exec" ]
+			}
+		},
+		"write": {
+			"uci": [ "wireless", "network", "dhcp", "firewall" ]
+		}
+	}
+}

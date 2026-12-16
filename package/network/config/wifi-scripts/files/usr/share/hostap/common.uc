@@ -130,6 +130,10 @@ function wdev_create(phy, name, data)
 	     rtnl.request(rtnl.const.RTM_SETLINK, 0, { dev: reuse_ifname, ifname: name}) != false)) {
 		req.dev = req.ifname;
 		delete req.ifname;
+		// it keeps 4addr from its last use otherwise
+		let cur = nl80211.request(nl80211.const.NL80211_CMD_GET_INTERFACE, 0, { dev: name });
+		if (!req["4addr"] && cur && cur["4addr"])
+			req["4addr"] = 0;
 		nl80211.request(nl80211.const.NL80211_CMD_SET_INTERFACE, 0, req);
 		reused = true;
 	} else {

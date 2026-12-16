@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mlody1212 <kudzo51@gmail.com>
+Date: Thu, 12 Nov 2026 21:02:23 +0100
+Subject: [PATCH] net: bcm4908_enet: make the RX/TX ring sizes adjustable with
+ ethtool -G
+
+On the BCM4908 the WAN port sits on the SF2 switch, so WAN traffic has to
+pass the switch's small on-chip buffer before it reaches the CPU. The only
+other buffer is the 200-entry RX ring - less than a millisecond at
+2.5 Gbit/s - and bursts from a 2.5G WAN get dropped at the switch ingress
+(the WAN port's RxDiscarded matched the TCP retransmissions one to one).
+
+Expose both ring sizes through ethtool so a longer RX ring can be measured
+without rebuilding the kernel. Changing them restarts the DMA; the defaults
+stay as they were. (Measured later: the drops came from the SF2 egress queue
+thresholds, fixed by 738, not from the ring size. The knob stays for tests.)
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+ drivers/net/ethernet/broadcom/bcm4908_enet.c | 78 +++++++++++++++++++-
+ 1 file changed, 74 insertions(+), 4 deletions(-)
+
+--- a/drivers/net/ethernet/broadcom/bcm4908_enet.c
++++ b/drivers/net/ethernet/broadcom/bcm4908_enet.c
+@@ -28,6 +28,8 @@
+ #define ENET_TX_BDS_NUM				200
+ #define ENET_RX_BDS_NUM				200
+ #define ENET_RX_BDS_NUM_MAX			8192
++#define ENET_TX_BDS_NUM_MAX			4096
++#define ENET_BDS_NUM_MIN			16
+ 
+ #define ENET_DMA_INT_DEFAULTS			(ENET_DMA_CH_CFG_INT_DONE | \
+ 						 ENET_DMA_CH_CFG_INT_NO_DESC | \
+@@ -208,22 +210,26 @@ static void bcm4908_enet_dma_free(struct
+ 	size = rx_ring->length * sizeof(struct bcm4908_enet_dma_ring_bd);
+ 	if (rx_ring->cpu_addr)
+ 		dma_free_coherent(dev, size, rx_ring->cpu_addr, rx_ring->dma_addr);
++	rx_ring->cpu_addr = NULL;
+ 	kfree(rx_ring->slots);
++	rx_ring->slots = NULL;
+ 
+ 	size = tx_ring->length * sizeof(struct bcm4908_enet_dma_ring_bd);
+ 	if (tx_ring->cpu_addr)
+ 		dma_free_coherent(dev, size, tx_ring->cpu_addr, tx_ring->dma_addr);
++	tx_ring->cpu_addr = NULL;
+ 	kfree(tx_ring->slots);
++	tx_ring->slots = NULL;
+ }
+ 
+-static int bcm4908_enet_dma_alloc(struct bcm4908_enet *enet)
++static int bcm4908_enet_dma_alloc(struct bcm4908_enet *enet, int rx_len, int tx_len)
+ {
+ 	struct bcm4908_enet_dma_ring *tx_ring = &enet->tx_ring;
+ 	struct bcm4908_enet_dma_ring *rx_ring = &enet->rx_ring;
+ 	struct device *dev = enet->dev;
+ 	int err;
+ 
+-	tx_ring->length = ENET_TX_BDS_NUM;
++	tx_ring->length = tx_len;
+ 	tx_ring->is_tx = 1;
+ 	tx_ring->cfg_block = ENET_DMA_CH_TX_CFG;
+ 	tx_ring->st_ram_block = ENET_DMA_CH_TX_STATE_RAM;
+@@ -233,7 +239,7 @@ static int bcm4908_enet_dma_alloc(struct
+ 		return err;
+ 	}
+ 
+-	rx_ring->length = ENET_RX_BDS_NUM;
++	rx_ring->length = rx_len;
+ 	rx_ring->is_tx = 0;
+ 	rx_ring->cfg_block = ENET_DMA_CH_RX_CFG;
+ 	rx_ring->st_ram_block = ENET_DMA_CH_RX_STATE_RAM;
+@@ -846,6 +852,69 @@ static int bcm4908_enet_change_mtu(struc
+ 	return 0;
+ }
+ 
++/*
++ * Ring sizes. The RX ring is the only buffer between the switch's small
++ * on-chip memory and the CPU: when a burst arrives faster than NAPI empties
++ * the ring, the switch drops the rest at its ingress port. A longer ring
++ * trades memory for burst tolerance (each RX descriptor holds a 2 KiB buffer).
++ */
++static void bcm4908_enet_get_ringparam(struct net_device *netdev,
++				       struct ethtool_ringparam *ring,
++				       struct kernel_ethtool_ringparam *kernel_ring,
++				       struct netlink_ext_ack *extack)
++{
++	struct bcm4908_enet *enet = netdev_priv(netdev);
++
++	ring->rx_max_pending = ENET_RX_BDS_NUM_MAX;
++	ring->tx_max_pending = ENET_TX_BDS_NUM_MAX;
++	ring->rx_pending = enet->rx_ring.length;
++	ring->tx_pending = enet->tx_ring.length;
++}
++
++static int bcm4908_enet_set_ringparam(struct net_device *netdev,
++				      struct ethtool_ringparam *ring,
++				      struct kernel_ethtool_ringparam *kernel_ring,
++				      struct netlink_ext_ack *extack)
++{
++	struct bcm4908_enet *enet = netdev_priv(netdev);
++	bool running = netif_running(netdev);
++	int err, ret;
++
++	if (ring->rx_pending < ENET_BDS_NUM_MIN || ring->tx_pending < ENET_BDS_NUM_MIN) {
++		NL_SET_ERR_MSG_MOD(extack, "at least 16 RX and 16 TX descriptors needed");
++		return -EINVAL;
++	}
++	if (ring->rx_pending == enet->rx_ring.length &&
++	    ring->tx_pending == enet->tx_ring.length)
++		return 0;
++
++	if (running)
++		bcm4908_enet_stop(netdev);
++
++	bcm4908_enet_dma_free(enet);
++	err = bcm4908_enet_dma_alloc(enet, ring->rx_pending, ring->tx_pending);
++	if (err) {
++		netdev_err(netdev, "Failed to allocate rings, falling back to the defaults\n");
++		ret = bcm4908_enet_dma_alloc(enet, ENET_RX_BDS_NUM, ENET_TX_BDS_NUM);
++		if (ret)
++			return ret;
++	}
++
++	if (running) {
++		ret = bcm4908_enet_open(netdev);
++		if (ret)
++			return ret;
++	}
++
++	return err;
++}
++
++static const struct ethtool_ops bcm4908_enet_ethtool_ops = {
++	.get_link = ethtool_op_get_link,
++	.get_ringparam = bcm4908_enet_get_ringparam,
++	.set_ringparam = bcm4908_enet_set_ringparam,
++};
++
+ static const struct net_device_ops bcm4908_enet_netdev_ops = {
+ 	.ndo_open = bcm4908_enet_open,
+ 	.ndo_stop = bcm4908_enet_stop,
+@@ -886,7 +955,7 @@ static int bcm4908_enet_probe(struct pla
+ 	if (err)
+ 		return err;
+ 
+-	err = bcm4908_enet_dma_alloc(enet);
++	err = bcm4908_enet_dma_alloc(enet, ENET_RX_BDS_NUM, ENET_TX_BDS_NUM);
+ 	if (err)
+ 		return err;
+ 
+@@ -897,6 +966,7 @@ static int bcm4908_enet_probe(struct pla
+ 	if (err)
+ 		eth_hw_addr_random(netdev);
+ 	netdev->netdev_ops = &bcm4908_enet_netdev_ops;
++	netdev->ethtool_ops = &bcm4908_enet_ethtool_ops;
+ 	netdev->min_mtu = ETH_ZLEN;
+ 	netdev->mtu = ETH_DATA_LEN;
+ 	netdev->max_mtu = ENET_MTU_MAX;

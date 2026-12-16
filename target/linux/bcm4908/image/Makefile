@@ -6,6 +6,13 @@ include $(INCLUDE_DIR)/image.mk
 DEVICE_VARS += ASUS_PRODUCTID ASUS_BUILD_NO ASUS_FW_REV ASUS_EXT_NO
 DEVICE_VARS += NETGEAR_BOARD_ID NETGEAR_REGION
 DEVICE_VARS += SOC
+# bcm4908img takes the bootfs files and the cferam of this board instead of the
+# device's own (a second build of the same board, e.g. the LAN 5-8 one)
+DEVICE_VARS += BCM4908IMG_BOARD
+
+# The AX11000 v1 cferam is a vendor file, not part of this tree (ax6000/FIRMWARE.md).
+# Without it no AX11000 image is made, so that an AX6000 build does not need it.
+AX11000_CFERAM := $(STAGING_DIR_IMAGE)/bcm63xx-cfe/tplink,archer-ax11000-v1/cferam.000
 
 define Image/Prepare
 	cp bootfs*.its* $(KDIR)/
@@ -30,10 +37,10 @@ endef
 define Build/bcm4908img
 	rm -fr $@-bootfs
 	mkdir -p $@-bootfs
-	cp -r $(DEVICE_NAME)/* $@-bootfs/
+	cp -r $(or $(BCM4908IMG_BOARD),$(DEVICE_NAME))/* $@-bootfs/
 	touch $@-bootfs/1-openwrt
 	cp $(DTS_DIR)/$(firstword $(DEVICE_DTS)).dtb $@-bootfs/94908.dtb
-	cp $(STAGING_DIR_IMAGE)/bcm63xx-cfe/$(subst _,$(comma),$(DEVICE_NAME))/cferam.000 $@-bootfs/
+	cp $(STAGING_DIR_IMAGE)/bcm63xx-cfe/$(subst _,$(comma),$(or $(BCM4908IMG_BOARD),$(DEVICE_NAME)))/cferam.000 $@-bootfs/
 	cp $(IMAGE_KERNEL) $@-bootfs/vmlinux.lz
 
 	$(STAGING_DIR_HOST)/bin/mkfs.jffs2 --pad=0x800000 --little-endian --squash-uids \
@@ -72,6 +79,9 @@ define Device/Default
   BLOCKSIZE := 128k
   PAGESIZE := 2048
   IMAGE/bin := append-ubi | bcm4908img
+  # empty = the device's own; reset here, or the value of the previous device
+  # definition leaks into the next one (custom DEVICE_VARS are not cleared)
+  BCM4908IMG_BOARD :=
 endef
 
 define Device/asus_gt-ac5300
@@ -107,6 +117,67 @@ define Device/netgear_r8000p
   NETGEAR_REGION := 1
 endef
 TARGET_DEVICES += netgear_r8000p
+
+define Device/tplink_archer-ax6000-v1
+  DEVICE_VENDOR := TP-Link
+  DEVICE_MODEL := Archer AX6000
+  DEVICE_VARIANT := v1
+  DEVICE_DTS := broadcom/bcmbca/bcm4908-tplink-archer-ax6000-v1
+  DEVICE_PACKAGES := bcm43684-firmware bcm5499x-firmware
+  IMAGES := bin
+  IMAGE/bin := append-ubi | bcm4908img
+endef
+TARGET_DEVICES += tplink_archer-ax6000-v1
+
+define Device/tplink_archer-ax6000-v1-lan58
+  $(Device/tplink_archer-ax6000-v1)
+  DEVICE_VARIANT := v1 (LAN 5-8)
+  DEVICE_DTS := broadcom/bcmbca/bcm4908-tplink-archer-ax6000-v1-lan58
+  # Sockets 5-8 instead of the 2.5G WAN (#132). Same board: bootfs files,
+  # cferam and the sysupgrade board check as for the default build.
+  BCM4908IMG_BOARD := tplink_archer-ax6000-v1
+  SUPPORTED_DEVICES := tplink,archer-ax6000-v1
+endef
+TARGET_DEVICES += tplink_archer-ax6000-v1-lan58
+
+define Device/tplink_archer-ax6000-v1-lan58dsa
+  $(Device/tplink_archer-ax6000-v1-lan58)
+  DEVICE_VARIANT := v1 (LAN 5-8 DSA)
+  DEVICE_DTS := broadcom/bcmbca/bcm4908-tplink-archer-ax6000-v1-lan58dsa
+endef
+TARGET_DEVICES += tplink_archer-ax6000-v1-lan58dsa
+
+define Device/tplink_archer-ax11000-v1
+  DEVICE_VENDOR := TP-Link
+  DEVICE_MODEL := Archer AX11000
+  DEVICE_VARIANT := v1
+  DEVICE_DTS := broadcom/bcmbca/bcm4908-tplink-archer-ax11000-v1
+  # three BCM43684 radios, same firmware as the AX6000. WAN PHY: the BCM54991E, as on
+  # the AX6000 (chip marking read on the board 2026-09-30; there is no BCM84861, which
+  # WikiDevi names) - patch 702 + its firmware, as the stock board table says.
+  DEVICE_PACKAGES := bcm43684-firmware bcm5499x-firmware
+  IMAGES := $(if $(wildcard $(AX11000_CFERAM)),bin)
+  IMAGE/bin := append-ubi | bcm4908img
+endef
+TARGET_DEVICES += tplink_archer-ax11000-v1
+
+define Device/tplink_archer-ax11000-v1-lan58
+  $(Device/tplink_archer-ax11000-v1)
+  DEVICE_VARIANT := v1 (LAN 5-8)
+  DEVICE_DTS := broadcom/bcmbca/bcm4908-tplink-archer-ax11000-v1-lan58
+  # Sockets 5-8 instead of the 2.5G WAN (#132). Same board: bootfs files,
+  # cferam and the sysupgrade board check as for the default build.
+  BCM4908IMG_BOARD := tplink_archer-ax11000-v1
+  SUPPORTED_DEVICES := tplink,archer-ax11000-v1
+endef
+TARGET_DEVICES += tplink_archer-ax11000-v1-lan58
+
+define Device/tplink_archer-ax11000-v1-lan58dsa
+  $(Device/tplink_archer-ax11000-v1-lan58)
+  DEVICE_VARIANT := v1 (LAN 5-8 DSA)
+  DEVICE_DTS := broadcom/bcmbca/bcm4908-tplink-archer-ax11000-v1-lan58dsa
+endef
+TARGET_DEVICES += tplink_archer-ax11000-v1-lan58dsa
 
 define Device/tplink_archer-c2300-v1
   DEVICE_VENDOR := TP-Link

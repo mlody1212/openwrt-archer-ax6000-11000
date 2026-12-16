@@ -1,0 +1,51 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# led-ax6000 <state|0xNN>  — set the Archer AX6000 RGB status LED.
+# The LED controller is an i2c chip at 0x10 on /dev/i2c-<bus> (SoC BSC, grp_a).
+# One status byte selects colour/animation (RE'd from stock ledcenter):
+#   0x00/0x08=off  0x01=blue  0x02=red  0x03=orange  0x04-0x07=ring anim  0x09=red-blink
+# Byte per state is configurable in /etc/config/ledcenter (so colours can be changed).
+
+# Only on the AX6000: the AX11000 (same image family, 2026-09-30) drives its LEDs
+# with a TI LP55231 at 0x32 through the kernel, and nobody knows what might sit
+# at 0x10 on its bus.
+[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = "tplink,archer-ax6000-v1" ] || exit 0
+
+BUS=0
+ADDR=0x10
+
+uci_byte() {	# uci_byte <section> <default>
+	local v
+	v="$(uci -q get ledcenter.$1.byte)"
+	[ -n "$v" ] && echo "$v" || echo "$2"
+}
+
+# globals
+en="$(uci -q get ledcenter.globals.enabled)"; [ -z "$en" ] && en=1
+night="$(uci -q get ledcenter.globals.night_off)"; [ -z "$night" ] && night=0
+b0="$(uci -q get ledcenter.globals.bus)"; [ -n "$b0" ] && BUS="$b0"
+
+state="$1"
+
+# LED globally disabled or night mode -> force off (unless explicitly 'off' already)
+if [ "$en" = "0" ] || [ "$night" = "1" ]; then
+	[ "$state" = "raw-force" ] || state=off
+fi
+
+case "$state" in
+	boot|loading)		byte=$(uci_byte boot 0x04) ;;
+	checking)		byte=$(uci_byte checking 0x03) ;;
+	ok|online)		byte=$(uci_byte ok 0x01) ;;
+	nointernet|offline)	byte=$(uci_byte nointernet 0x02) ;;
+	error|alert)		byte=$(uci_byte error 0x09) ;;
+	off)			byte=0x00 ;;
+	0x*|[0-9]*)		byte="$state" ;;	# raw byte passthrough
+	*)			echo "usage: led-ax6000 boot|checking|ok|nointernet|error|off|0xNN" >&2; exit 1 ;;
+esac
+
+i2ctransfer -y "$BUS" w1@$ADDR "$byte" >/dev/null 2>&1
+
+# Written by someone other than led-monitor (the WAN hotplug, a LuCI preview, the
+# night-mode button): led-monitor puts the real state back within a few seconds.
+[ -n "$LED_FROM_MONITOR" ] || : > /tmp/led_force_recheck

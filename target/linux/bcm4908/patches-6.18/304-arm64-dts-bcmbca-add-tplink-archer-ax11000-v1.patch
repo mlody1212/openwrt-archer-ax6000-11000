@@ -1,0 +1,502 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Wed, 30 Sep 2026 14:00:00 +0200
+Subject: [PATCH] arm64: dts: bcmbca: add TP-Link Archer AX11000 v1
+
+BCM4908 board with three BCM43684 radios (pcie0: 5 GHz upper band, pcie1:
+2.4 GHz, pcie2: 5 GHz lower band), the SF2 switch for LAN1-4, a cascaded
+BCM53134S for LAN5-8, a 2.5G WAN PHY behind the SerDes and a TI LP55231 LED
+driver. The board description follows the TP-Link Archer AX6000 v1 one: the
+board parameter table of the stock firmware (94908TP_AX11000) matches that of
+the AX6000 v1 entry by entry apart from the trigger of two buttons, so the
+buttons, Bluetooth, USB, switch ports and WAN PHY are taken over as they are;
+new are &pcie2 and the LP55231.
+
+The NAND partition table was read from the CFE NVRAM in a dump of the
+unit's NAND and matches the partitions in the stock boot log.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/arch/arm64/boot/dts/broadcom/bcmbca/Makefile
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/Makefile
+@@ -6,6 +6,7 @@ dtb-$(CONFIG_ARCH_BCMBCA) += \
+ 				bcm4908-asus-gt-ac5300.dtb \
+ 				bcm4908-netgear-raxe500.dtb \
+ 				bcm4908-tplink-archer-ax6000-v1.dtb \
++				bcm4908-tplink-archer-ax11000-v1.dtb \
+ 				bcm94908.dtb \
+ 				bcm4912-asus-gt-ax6000.dtb \
+ 				bcm94912.dtb \
+--- /dev/null
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-tplink-archer-ax11000-v1.dts
+@@ -0,0 +1,471 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
++/*
++ * TP-Link Archer AX11000 v1 (BCM4908, 3x BCM43684, BCM53134S, 2.5G WAN PHY).
++ *
++ * Derived from our Archer AX6000 v1 device tree: the board parameter table the
++ * stock firmware 2.2.1 (20250725) compiles into both its kernel and its CFE,
++ * "94908TP_AX11000", decodes to the same entries as the one of the AX6000 v1
++ * (WAN PHY clause 45 @0x1d with pair swap and reset on GPIO 0 active low,
++ * BCM53134 @0x1e over RGMII with reset on GPIO 29, GPHYs 0x08-0x0b, the
++ * buttons on GPIO 22/23/26/30, Bluetooth on the HS-UART with reset on GPIO 8,
++ * I2C on GPIO 18/19, 1 GiB of DDR3) - only two buttons trigger differently
++ * (press instead of hold, which does not matter here). What is new: the third
++ * radio on pcie2 and a real TI LP55231 LED driver at 0x32 (on the AX6000 the
++ * LP55231 in the stock DTB was a dead end, its LEDs sit behind a chip at 0x10).
++ * First test image, 2026-09-30: nothing here has run on an AX11000 yet.
++ * Sources: ax11000-openwrt/docs/STOCK-FW-AX11000-ANALIZA.md, GPL-AX11000-ANALIZA.md.
++ */
++
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/input.h>
++#include <dt-bindings/leds/common.h>
++
++#include "bcm4908.dtsi"
++
++/ {
++	compatible = "tplink,archer-ax11000-v1", "brcm,bcm4908", "brcm,bcmbca";
++	model = "TP-Link Archer AX11000 v1";
++
++	memory@0 {
++		device_type = "memory";
++		reg = <0x00 0x00 0x00 0x40000000>;
++	};
++
++	/*
++	 * GPIO buttons, all active low: LED=22, WPS=23, Reset=26, WiFi=30 - from the
++	 * stock board table 94908TP_AX11000 and its button hooks (reset/wps/led/wlan),
++	 * the same pins as the AX6000 v1, where they were confirmed on hardware.
++	 * Reset (GPIO 26) is also the CFE recovery button.
++	 */
++	gpio-keys-polled {
++		compatible = "gpio-keys-polled";
++		poll-interval = <100>;
++
++		key-led {
++			label = "LED";
++			linux,code = <KEY_LIGHTS_TOGGLE>;
++			gpios = <&gpio0 22 GPIO_ACTIVE_LOW>;
++		};
++
++		key-wps {
++			label = "WPS";
++			linux,code = <KEY_WPS_BUTTON>;
++			gpios = <&gpio0 23 GPIO_ACTIVE_LOW>;
++		};
++
++		key-restart {
++			label = "Reset";
++			linux,code = <KEY_RESTART>;
++			gpios = <&gpio0 26 GPIO_ACTIVE_LOW>;
++		};
++
++		key-wifi {
++			label = "WiFi";
++			linux,code = <KEY_RFKILL>;
++			gpios = <&gpio0 30 GPIO_ACTIVE_LOW>;
++		};
++	};
++
++	/*
++	 * Bluetooth: Broadcom BCM20704 (U8) on the high speed UART, GPIO 10-13 =
++	 * CTS, RTS, RXD, TXD, interrupt SPI 34 (both checked with test modules on
++	 * 2026-09-29). Its reset line is GPIO 8, high = run (stock's reset_bt
++	 * pulses it 1-0-1): hci_bcm holds it low while the port is closed and
++	 * powers the controller up on open, so it always starts at 115200 before
++	 * hci_bcm moves it to max-speed (2 Mbit/s is exact with the 50 MHz clock).
++	 * RTS must be deasserted during that power-up, or the controller starts in
++	 * autobaud mode and answers only its first command: the brcm,bcm20704a2
++	 * compatible (patch 752) makes hci_bcm do that (drive_rts_on_open).
++	 */
++	serial@ff858400 {
++		compatible = "brcm,bcm4908-hs-uart";
++		reg = <0x00 0xff858400 0x00 0x1e0>;
++		interrupts = <GIC_SPI 34 IRQ_TYPE_LEVEL_HIGH>;
++		clocks = <&periph_clk>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&pins_hs_uart>;
++
++		bluetooth {
++			compatible = "brcm,bcm20704a2";
++			shutdown-gpios = <&gpio0 8 GPIO_ACTIVE_HIGH>;
++			max-speed = <2000000>;
++		};
++	};
++};
++
++/* MAC set at runtime from wlan_nvram via board.d/02_network (mac@106a0 was bogus) */
++
++/* Port power and over-current polarity as the BCA SDK sets them for a board
++ * that names no USB power GPIOs (CFE reports this one as 94908REF): both bits
++ * set (bcm_usb_host_hw_init_4908). Without brcm,ipp the port power output was
++ * not inverted and nothing plugged into the USB ports was ever seen; setting
++ * IPP on the running router made a USB stick enumerate at once (2026-09-27).
++ */
++&usb_phy {
++	brcm,ioc = <1>;
++	brcm,ipp = <1>;
++	status = "okay";
++};
++
++&ehci {
++	status = "okay";
++};
++
++&ohci {
++	status = "okay";
++};
++
++&xhci {
++	status = "okay";
++};
++
++/* PCIe0/1: the two BCM43684 WiFi chips (5 GHz on pcie0, 2.4 GHz on pcie1).
++ * PERST# is the MISC pcie_reset controller, which pcie-brcmstb only uses under
++ * the name "perst" (mainline's bcm4908.dtsi calls it "pcie"), and each
++ * controller needs its PMB power domain - without it the first register access
++ * ends in an external abort. dma-ranges: inbound DMA over the first 1 GiB
++ * (patch 710 opens UBUS access for it). MSI arrives on the controller's own GIC
++ * line (SPI 59/60), but CPU_INTR1 bit 9 is still masked, so the WiFi driver
++ * polls (task #60). */
++&pcie0 {
++	power-domains = <&pmb BCM_PMB_PCIE0>;
++	resets = <&pcie_reset 0>;
++	reset-names = "perst";
++	dma-ranges = <0x42000000 0x0 0x00000000  0x0 0x00000000  0x0 0x40000000>;
++	/* Enable the brcm-pcie internal MSI controller. pcie-brcmstb only calls
++	 * brcm_pcie_enable_msi() when "msi-parent" points at the node itself; the
++	 * bcm4908 SoC dtsi omits msi-controller/msi-parent (mainline WiFi never
++	 * worked, so nobody hit it) -> the 43684 got pdev->irq=0 and brcmfmac's
++	 * request_irq failed. This wires up MSI so the WiFi IRQ is allocated.
++	 *
++	 * pcie-brcmstb reads the MSI at interrupt INDEX 1 (irq_of_parse_and_map(np,1))
++	 * and installs it as a *chained* handler (brcm_pcie_msi_isr demuxes the
++	 * controller's MSI status reg). The bcm4908 PCIe controller has a single GIC
++	 * line (SPI 59) which is that MSI source; index 0 ("pcie") is unused by the
++	 * driver. So we override the SoC's single-entry "interrupts" to add index 1
++	 * pointing at the same SPI 59 -> MSI maps, WiFi IRQ gets allocated. */
++	interrupts = <GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>,
++		     <GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>;
++	interrupt-names = "pcie", "msi";
++	msi-controller;
++	msi-parent = <&pcie0>;
++	status = "okay";
++};
++
++&pcie1 {
++	power-domains = <&pmb BCM_PMB_PCIE1>;
++	resets = <&pcie_reset 1>;
++	reset-names = "perst";
++	dma-ranges = <0x42000000 0x0 0x00000000  0x0 0x00000000  0x0 0x40000000>;
++	/* internal MSI controller (see &pcie0) — needed for the 43684 WiFi IRQ.
++	 * Same fix: add MSI at interrupt index 1 = the controller's single GIC line
++	 * (SPI 60 for pcie1) so brcm_pcie_enable_msi() can map/chain it. */
++	interrupts = <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>,
++		     <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>;
++	interrupt-names = "pcie", "msi";
++	msi-controller;
++	msi-parent = <&pcie1>;
++	status = "okay";
++};
++
++/* Third radio, 5 GHz-1 (lower band, 36-64: the stock firmware calls it wl2/eth8,
++ * nvram section 3:), BCM43684 0x442b. pcie2 is defined by patch 302; GIC SPI 61
++ * is INTERRUPT_PCIE_2_CPU_INTR in the SDK's 4908_intr.h (pcie0 = 59, pcie1 = 60),
++ * power domain PMB bus 0 / device 2, reset = bit 2 of miscPCIECtrl. As on pcie0/1
++ * the MSI goes out on the controller's own GIC line (index 1). No mainline board
++ * has used pcie2 so far - the first AX11000 boot tells whether it links. */
++&pcie2 {
++	power-domains = <&pmb BCM_PMB_PCIE2>;
++	resets = <&pcie_reset 2>;
++	reset-names = "perst";
++	dma-ranges = <0x42000000 0x0 0x00000000  0x0 0x00000000  0x0 0x40000000>;
++	interrupts = <GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH>,
++		     <GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH>;
++	interrupt-names = "pcie", "msi";
++	msi-controller;
++	msi-parent = <&pcie2>;
++	status = "okay";
++};
++
++/* LAN1-4 + WAN on the SF2 switch inside the BCM4908 */
++&ports {
++	port@0 {
++		reg = <0>;
++		label = "lan1";
++	};
++
++	port@1 {
++		reg = <1>;
++		label = "lan2";
++	};
++
++	port@2 {
++		reg = <2>;
++		label = "lan3";
++	};
++
++	port@3 {
++		reg = <3>;
++		label = "lan4";
++	};
++
++	/* Port 7 -> SERDES -> BCM54991E 2.5G WAN PHY (crossbar INT_P7 -> SERDES).
++	 * WAN-MODE build 2026-07-06 (WAN fix test): the crossbar muxes INT_P7 to EITHER
++	 * SERDES(WAN) OR RGMII(53134 cascade), NEVER both. This build routes it to the
++	 * 2.5G WAN so the `wan` netdev + PHY config_init (2nd-reset/GPIO8/phyrst) actually
++	 * run. lan5-8 are sacrificed for the WAN test (switch cascade = separate build). */
++	/* DUMB build (2026-07-11): port 7 = plain RGMII trunk to the BCM53134 used as a
++	 * DUMB switch (raw frames, one L2 domain). NOT a DSA-link — SF2 tags it "port7",
++	 * CPU sees all LAN5-8 as the single "sw" netdev. The 53134 is init'd out-of-DSA
++	 * by /etc/init.d/bcm53134 (mdio pseudo-PHY 0x1e). Per-port DSA is impossible here:
++	 * the brcm tag has no device field (Research 2026-07-11). */
++	/* WAN-MODE (2026-07-12, switched over to make room for WiFi): port 7 -> SERDES ->
++	 * 54991E 2.5G WAN. phy-mode "sgmii" = proven recipe f1e84ea0 (2026-07-10, 1G, OK);
++	 * patch 705 adds the 2500BASE-X advertisement, 704 parks INT_RUNNER->RGMII (TX fix).
++	 * LAN5-8 (53134) are sacrificed until the Runner lands (#47 = both at once + smart). */
++	port@7 {
++		reg = <7>;
++		phy-mode = "sgmii";
++		phy-handle = <&wan_phy>;
++		label = "wan";
++	};
++};
++
++/* Mark the internal SF2 as DSA tree 0 switch 0 (the BCM53134 is switch 1) so the
++ * DSA cascade (SF2 port 7 <-> 53134 IMP port 8) forms a single tree. */
++&{/soc/bus@80000/ethernet-switch@0} {
++	dsa,member = <0 0>;
++};
++
++/* Add WAN PHY to MDIO bus */
++&mdio {
++	/*
++	 * The off-chip BCM54991E 2.5G PHY hangs on the external MDC/MDIO pins
++	 * (GPIO48/49). They come up UNCLAIMED, so the PHY is unreachable (reads
++	 * 0xffff/0x0) while the on-chip GPHYs work. Mux GPIO48/49 to MDIO
++	 * (mux 0, per GPL bp_funcs.c 4908 BP_PINMUX_FNTYPE_xMII|11 VAL_0).
++	 */
++	pinctrl-names = "default";
++	pinctrl-0 = <&pins_mdio>;
++
++	/* BCM54991E "Blackfin" 2.5G WAN PHY (Clause-45) at MDIO 0x1d.
++	 * UART-CONFIRMED on the live stock (2026-07-02): `ethctl phy ext 0x1d 0x10002/3`
++	 * reads 0x3590:0x5099 = the working 54991E; `0x1e` reads 0x0140 = the BCM53134.
++	 * (Stock boardparms/DTB list init-addr 0x1e, but the runtime PHY is 0x1d — the
++	 * fw remaps it. So the correct runtime WAN address is 0x1d, which we use.)
++	 */
++	wan_phy: ethernet-phy@1d {
++		compatible = "ethernet-phy-id3590.5090";
++		reg = <0x1d>;
++		/*
++		 * enable-gpios = SoC GPIO0, ACTIVE-HIGH = the 54991E enable/power line.
++		 * BREAKTHROUGH (live UART, 2026-07-03): the 54991E reads 0xffff on MDIO
++		 * until GPIO0 is driven HIGH — stock fw holds it high (GPIO dir 0xff800500
++		 * bit0 = 1: stock 0x20000101 vs our 0x20000000), OpenWrt never did. Driving
++		 * GPIO0 high makes the PHY answer 0x3590:0x5099 instantly (even pre-serdes);
++		 * the fw upload then reports "CPU running". Driver holds it high at bring-up.
++		 * Narrowed live: GPIO0 REQUIRED, GPIO8 (also high on stock) is not.
++		 *
++		 * NO phyrst-gpios: the stock 94908 DTB has none; GPIO22 = SPI slave-select
++		 * on this board (94908REF), not a PHY reset.
++		 */
++		enable-gpios = <&gpio0 0 GPIO_ACTIVE_HIGH>;
++		/* No auxen-gpios: GPIO8, which stock also holds high, is the Bluetooth
++		 * controller's reset (serial@ff858400 above), not a WAN line; tested
++		 * 2026-07-06 as a possible copper enable, it made no difference. */
++		/* NO phyrst-gpios: GPIO22 is NOT a PHY reset, it is the LED button (an input) -
++		 * confirmed on hardware by a live press-test on stock 2026-07-12 (GPIO22 goes low
++		 * when the LED button is pressed; see gpio-keys-polled). The earlier "phyrst on
++		 * 22" was wrong - we were driving an input pin as an output - and was a long shot
++		 * anyway: WAN works without it. */
++	};
++
++	/* DUMB build: NO b53 DSA node for the BCM53134 — it is driven out-of-DSA by
++	 * /etc/init.d/bcm53134 via mdio pseudo-PHY 0x1e. SF2 port7 is a plain "sw" trunk.
++	 * (Per-port DSA cascade impossible: brcm tag lacks a device field. wan_phy@1d
++	 * stays orphaned/harmless so the MDC/MDIO pinmux is unchanged.) */
++};
++
++/*
++ * Define the pins_mdio pinmux node referenced by &mdio above. GPIO48=MDC,
++ * GPIO49=MDIO at mux function 0 — uses the "mdio" function (group "mdio_grp")
++ * added to drivers/pinctrl/bcm/pinctrl-bcm4908.c. pinctrl@560 has no label in
++ * bcm4908.dtsi, so reference it by full path.
++ */
++&{/bus@ff800000/pinctrl@560} {
++	pins_mdio: mdio-pins {
++		function = "mdio";
++		groups = "mdio_grp";
++	};
++};
++
++&nand_controller {
++	status = "okay";
++};
++
++&nandcs {
++	nand-ecc-strength = <4>;
++	nand-ecc-step-size = <512>;
++	nand-on-flash-bbt;
++
++	#address-cells = <1>;
++	#size-cells = <0>;
++
++	/*
++	 * AX11000 v1: 512 MiB NAND (ESMT F59L4G81A, 2048+64 byte pages, 128 KiB blocks). The table
++	 * is the one the CFE keeps in its NVRAM (ulNandPartOfsKb/ulNandPartSizeKb, read from the
++	 * unit's NAND dump 2026-09-30; the same method gives exactly the working AX6000 v1 table)
++	 * and matches what the dump holds: two 249 MiB firmware banks (bootfs JFFS2 + UBI rootfs),
++	 * tp_data (UBI) after them, the Broadcom DATA partition (JFFS2 with the unit's WiFi
++	 * calibration, .kernel_nvram.setting) and 1 MiB of bad block table at the end.
++	 */
++	partitions {
++		compatible = "brcm,bcm4908-partitions";
++		#address-cells = <1>;
++		#size-cells = <1>;
++
++		partition@0 {
++			label = "cferom";
++			reg = <0x0 0x100000>;
++			read-only;
++		};
++
++		partition@100000 {
++			compatible = "brcm,bcm4908-firmware";
++			reg = <0x100000 0xf900000>;
++		};
++
++		partition@fa00000 {
++			compatible = "brcm,bcm4908-firmware";
++			reg = <0xfa00000 0xf900000>;
++		};
++
++		/* Persistent TP-Link data (UBI): default-mac, cal backup - DO NOT erase */
++		partition@1f300000 {
++			label = "tp_data";
++			reg = <0x1f300000 0x800000>;
++			read-only;
++		};
++
++		/* Broadcom DATA (JFFS2): the stock firmware's /data, with .kernel_nvram.setting */
++		partition@1fb00000 {
++			label = "data";
++			reg = <0x1fb00000 0x400000>;
++			read-only;
++		};
++	};
++};
++
++/*
++ * LEDs: TI LP55231 at 0x32 on the hardware BSC (i2c0, GPIO 18/19), 9 channels
++ * d1-d9 run in threes (D1-D3, D4-D6, D7-D9 - most likely three RGB LEDs). Unlike
++ * the AX6000, where the LP55231 of the stock
++ * DTB was never there, the AX11000 stock firmware turns it on (profile
++ * "lp5523 chip-on"), builds leds-lp5523 into its kernel and drives it with
++ * lp5523ctrl through /sys/class/leds/d1/device/engine*. Parameters from the stock
++ * DTB: internal clock (clock-mode 1), led-cur 0x14 (2.0 mA), max-cur 0x20 (3.2 mA).
++ * If the chip does not ACK, the driver just fails its probe.
++ * The lp55xx driver needs a colour on every channel node and fails the probe
++ * with -EINVAL without one (first boot, 2026-10-01). The colours are a guess
++ * from the stock engine programs - D7-D9 are fed from VDD, as red LEDs need -
++ * and still have to be checked by eye: blue d1-d3, green d4-d6, red d7-d9.
++ */
++&i2c0 {
++	/* the SoC dtsi leaves these out - no board hung a device on it before */
++	#address-cells = <1>;
++	#size-cells = <0>;
++	status = "okay";
++
++	led-controller@32 {
++		compatible = "ti,lp55231";
++		reg = <0x32>;
++		clock-mode = /bits/ 8 <1>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		led@0 {
++			reg = <0>;
++			chan-name = "d1";
++			color = <LED_COLOR_ID_BLUE>;
++			led-cur = /bits/ 8 <0x14>;
++			max-cur = /bits/ 8 <0x20>;
++		};
++
++		led@1 {
++			reg = <1>;
++			chan-name = "d2";
++			color = <LED_COLOR_ID_BLUE>;
++			led-cur = /bits/ 8 <0x14>;
++			max-cur = /bits/ 8 <0x20>;
++		};
++
++		led@2 {
++			reg = <2>;
++			chan-name = "d3";
++			color = <LED_COLOR_ID_BLUE>;
++			led-cur = /bits/ 8 <0x14>;
++			max-cur = /bits/ 8 <0x20>;
++		};
++
++		led@3 {
++			reg = <3>;
++			chan-name = "d4";
++			color = <LED_COLOR_ID_GREEN>;
++			led-cur = /bits/ 8 <0x14>;
++			max-cur = /bits/ 8 <0x20>;
++		};
++
++		led@4 {
++			reg = <4>;
++			chan-name = "d5";
++			color = <LED_COLOR_ID_GREEN>;
++			led-cur = /bits/ 8 <0x14>;
++			max-cur = /bits/ 8 <0x20>;
++		};
++
++		led@5 {
++			reg = <5>;
++			chan-name = "d6";
++			color = <LED_COLOR_ID_GREEN>;
++			led-cur = /bits/ 8 <0x14>;
++			max-cur = /bits/ 8 <0x20>;
++		};
++
++		led@6 {
++			reg = <6>;
++			chan-name = "d7";
++			color = <LED_COLOR_ID_RED>;
++			led-cur = /bits/ 8 <0x14>;
++			max-cur = /bits/ 8 <0x20>;
++		};
++
++		led@7 {
++			reg = <7>;
++			chan-name = "d8";
++			color = <LED_COLOR_ID_RED>;
++			led-cur = /bits/ 8 <0x14>;
++			max-cur = /bits/ 8 <0x20>;
++		};
++
++		led@8 {
++			reg = <8>;
++			chan-name = "d9";
++			color = <LED_COLOR_ID_RED>;
++			led-cur = /bits/ 8 <0x14>;
++			max-cur = /bits/ 8 <0x20>;
++		};
++	};
++};
++
++/*
++ * SoC temperature (PVTMON) - direct register access, bypassing the blocked PMC DQM
++ * (cmd 70 = INVALID). PMAPVTMONControl @ PROC_MON(0x80280000)+0x100; the soc node has
++ * ranges <0 0 0x80000000 0x281000>, so reg is soc-relative 0x280100. temp_value@0x2c
++ * is the auto-scanned PVTMON ADC code. Driver: kmod-bcm4908-pvtmon (hwmon, NO thermal zone).
++ */
++&{/soc} {
++	pvtmon@280100 {
++		compatible = "brcm,bcm4908-pvtmon";
++		reg = <0x280100 0x40>;
++	};
++};

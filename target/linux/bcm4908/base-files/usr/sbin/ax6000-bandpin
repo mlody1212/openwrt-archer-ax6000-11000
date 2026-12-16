@@ -1,0 +1,250 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# Pin a station to one band (task #75).
+#
+# Why this is not done with a MAC filter: brcmfmac keeps AP SME in the firmware,
+# so hostapd never sees an Association Request and cannot refuse one. Pushing the
+# list into the firmware instead (WLC_SET_MACLIST/MACMODE) does disconnect the
+# station once, but it re-associates about half a minute later - the firmware
+# does not enforce it. Two days went into that dead end.
+#
+# hostapd's own ban list does work here, and the reason is visible in the source
+# rather than guessed: hostapd_notif_assoc() - the FullMAC association path, the
+# one our driver actually drives - calls hostapd_ubus_handle_event(), which looks
+# the address up in hapd->ubus.banned (src/ap/ubus.c) and returns
+# WLAN_STATUS_AP_UNABLE_TO_HANDLE_NEW_STA, at which point notif_assoc does
+# `goto fail` and drops the association. No firmware cooperation needed.
+#
+# So: ban the station on every interface that is NOT its chosen band, and it has
+# nowhere to go but the right one. With a shared SSID the client moves on its own
+# after a few rejections - which is precisely how band steering works anyway.
+# Since patch 745 (802.11v) a client that supports it is first asked to move with
+# a BSS transition request (ax6000-btm), so it normally never sees a rejection.
+#
+# The bans live in hostapd's memory and die with it, so they are re-armed
+# periodically by /etc/init.d/wifiband; ban_time is deliberately longer than the
+# refresh interval so there is never a window with no ban in place.
+#
+# Taking a ban away needs care (2026-09-30, found with a phone): del_client is
+# the only way to change a ban, and hostapd_bss_del_client() deauthenticates or
+# disassociates the station before it even looks at ban_time. "Clearing" the ban
+# on the band a device is supposed to use therefore kicked it off that band at
+# every refresh. A ban is now only taken away where list_bans shows one - a
+# station cannot be connected where it is banned, so nothing gets kicked. And
+# the MACs pinned by the last run are remembered in $STATE: a device taken off
+# the list is no longer visited by config_foreach, and its ban used to stay in
+# hostapd for up to 2 x interval (a phone "refused" 5 GHz for 20 minutes).
+
+. /lib/functions.sh
+
+CONF=wifiband
+ENABLED=0
+INTERVAL=600
+# tmpfs, like hostapd's bans: both are gone after a reboot
+STATE=/tmp/ax6000-bandpin.macs
+PINNED=
+
+# Reasons: 5 = DISASSOC_AP_BUSY. It is the honest code here - we are refusing to
+# take the station, not claiming it misbehaved.
+REASON=5
+
+log() { logger -t bandpin "$@"; }
+
+# --- hostapd interfaces, with the band each one is on --------------------------
+#
+# Read from hostapd rather than assuming phy0=5G/phy1=2.4G: which radio lands on
+# which band is a config matter and has changed before.
+band_of() {
+	local iface="$1" freq
+
+	# [^0-9]* rather than [ \t]*: inside a bracket expression POSIX sed reads
+	# \t as a literal backslash-t, not a tab, so the obvious spelling would
+	# quietly fail the day ubus indents its output differently.
+	freq=$(ubus call "hostapd.$iface" get_status 2>/dev/null |
+		sed -n 's/.*"freq":[^0-9]*\([0-9][0-9]*\).*/\1/p' | head -n1)
+
+	[ -n "$freq" ] || return 1
+	[ "$freq" -lt 3000 ] && echo 2g || echo 5g
+}
+
+hostapd_ifaces() {
+	# "hostapd" and "hostapd-auth" are the daemon-wide objects, not BSSes.
+	ubus list 2>/dev/null | sed -n 's/^hostapd\.\(.*\)$/\1/p'
+}
+
+# --- ban plumbing --------------------------------------------------------------
+#
+# ban_time is milliseconds; 0 removes an existing ban (see hostapd_bss_ban_client
+# in src/ap/ubus.c). Every del_client also disconnects the station if it is on
+# that interface - wanted when banning, never when unbanning (see the top).
+
+# the MACs hostapd bans on one interface, one per line, lower case
+bans_of() {
+	ubus call "hostapd.$1" list_bans 2>/dev/null |
+		jsonfilter -e '@.clients[*]' | tr 'A-Z' 'a-z'
+}
+
+# ban, or re-arm a ban; deauth=true kicks the station off this interface at once
+# instead of waiting for it to notice
+ban() {
+	local iface="$1" mac="$2" ms="$3"
+
+	ubus call "hostapd.$iface" del_client \
+		"{\"addr\":\"$mac\",\"reason\":$REASON,\"deauth\":true,\"ban_time\":$ms}" \
+		>/dev/null 2>&1
+}
+
+# take a ban away - only where there is one
+unban() {
+	local iface="$1" mac="$2"
+
+	bans_of "$iface" | grep -qx "$mac" || return 0
+	ubus call "hostapd.$iface" del_client \
+		"{\"addr\":\"$mac\",\"reason\":$REASON,\"deauth\":false,\"ban_time\":0}" \
+		>/dev/null 2>&1
+}
+
+# --- one configured device -----------------------------------------------------
+pin_device() {
+	local section="$1"
+	local mac band name enabled iface ifband ms
+
+	config_get mac "$section" mac
+	config_get band "$section" band
+	config_get name "$section" name "$section"
+	config_get_bool enabled "$section" enabled 1
+
+	[ -n "$mac" ] || return 0
+	mac=$(echo "$mac" | tr 'A-Z' 'a-z')
+
+	case "$band" in
+	2g | 5g) ;;
+	*)
+		log "device $name: band '$band' is not 2g or 5g, skipping"
+		return 0
+		;;
+	esac
+
+	ms=$((INTERVAL * 2 * 1000))
+
+	# Ask first (802.11v, task #66): a client moved by a BSS transition request
+	# never runs into the ban. Refused associations are what made Android drop
+	# the SSID altogether; the ban below only keeps the client where it is now.
+	# ax6000-btm returns at once when the client is not connected, is already on
+	# that band or does not support BSS transition.
+	if [ "$enabled" = 1 ] && [ -x /usr/sbin/ax6000-btm ]; then
+		/usr/sbin/ax6000-btm steer "$mac" "$band" >/dev/null 2>&1
+	fi
+
+	for iface in $(hostapd_ifaces); do
+		ifband=$(band_of "$iface") || continue
+
+		if [ "$enabled" = 1 ] && [ "$ifband" != "$band" ]; then
+			ban "$iface" "$mac" "$ms"
+		else
+			# Unban rather than leave alone: this is what makes a
+			# disabled entry, or a band that was just changed, take
+			# effect without restarting hostapd.
+			unban "$iface" "$mac"
+		fi
+	done
+	[ "$enabled" = 1 ] && PINNED="$PINNED $mac"
+	return 0
+}
+
+clear_device() {
+	local section="$1"
+	local mac iface
+
+	config_get mac "$section" mac
+	[ -n "$mac" ] || return 0
+	mac=$(echo "$mac" | tr 'A-Z' 'a-z')
+
+	for iface in $(hostapd_ifaces); do
+		unban "$iface" "$mac"
+	done
+}
+
+# unban the MACs the last run pinned that are not pinned now, then remember the
+# current ones
+release_stale() {
+	local mac iface
+
+	if [ -f "$STATE" ]; then
+		for mac in $(cat "$STATE"); do
+			case " $PINNED " in *" $mac "*) continue ;; esac
+			for iface in $(hostapd_ifaces); do
+				unban "$iface" "$mac"
+			done
+			log "$mac: no longer pinned, bans released"
+		done
+	fi
+	if [ -n "$PINNED" ]; then
+		echo $PINNED | tr ' ' '\n' > "$STATE"
+	else
+		rm -f "$STATE"
+	fi
+}
+
+show_device() {
+	local section="$1"
+	local mac band name enabled
+
+	config_get mac "$section" mac
+	config_get band "$section" band
+	config_get name "$section" name "$section"
+	config_get_bool enabled "$section" enabled 1
+
+	[ "$enabled" = 1 ] || band="$band (disabled)"
+	printf '  %-20s %-18s -> %s\n' "$name" "$mac" "$band"
+}
+
+load_globals() {
+	config_get_bool ENABLED global enabled 0
+	config_get INTERVAL global interval 600
+	[ "$INTERVAL" -ge 60 ] 2>/dev/null || INTERVAL=600
+}
+
+case "$1" in
+apply)
+	config_load "$CONF"
+	load_globals
+	if [ "$ENABLED" = 1 ]; then
+		config_foreach pin_device device
+	else
+		config_foreach clear_device device
+	fi
+	release_stale
+	;;
+clear)
+	config_load "$CONF"
+	config_foreach clear_device device
+	release_stale
+	;;
+status)
+	config_load "$CONF"
+	load_globals
+	echo "band pinning: $([ "$ENABLED" = 1 ] && echo on || echo off), refresh ${INTERVAL}s"
+	echo "configured:"
+	config_foreach show_device device
+	echo "radios:"
+	for i in $(hostapd_ifaces); do
+		printf '  %-14s %s\n' "$i" "$(band_of "$i" || echo '?')"
+	done
+	echo "bans currently held by hostapd:"
+	for i in $(hostapd_ifaces); do
+		printf '  %s: %s\n' "$i" "$(bans_of "$i" | tr '\n' ' ')"
+	done
+	echo "pinned by the last run: $(cat "$STATE" 2>/dev/null | tr '\n' ' ')"
+	;;
+interval)
+	config_load "$CONF"
+	load_globals
+	echo "$INTERVAL"
+	;;
+*)
+	echo "usage: $0 {apply|clear|status|interval}" >&2
+	exit 1
+	;;
+esac

@@ -1,0 +1,360 @@
+#!/bin/sh /etc/rc.common
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# uci-driven init for the external BCM53134 (LAN5-8) behind SF2 port 7 (RGMII trunk "sw").
+#
+# Per-port DSA is impossible (brcm tag has no device field), so the 53134 is driven
+# out-of-DSA here via mdio (pseudo-PHY 0x1e). Base = stock ext_switch_init (managed
+# forwarding + raw frames + flood to IMP + RGMII delay + force uplink + power up the
+# 4 downstream PHYs) => LAN5-8 as one L2 domain (DUMB).
+#
+# "SMART" (opt-in, /etc/config/bcm53134 -> globals.vlan=1): programs the 53134's own
+# 802.1Q engine per-port. Register sequence mirrors the in-kernel b53 driver for this
+# chip family (531x5/58xx): VLAN table on page 0x05 via VTA regs {ACCESS=0x80(8b),
+# INDEX=0x81(16b), ENTRY=0x83(32b)=(untag<<9)|members}, per-port PVID on page 0x34
+# reg (0x10+2*port), enable via VLAN_CTRL0/1/4/5 (page 0x34). Native VLAN egresses
+# UNTAGGED on the uplink (IMP=8) so the main LAN keeps "sw" untagged in br-lan; every
+# other VLAN egresses TAGGED -> use sw.<vid> on the OpenWrt side. `reload` re-applies
+# without a reboot.
+START=19
+
+BUS=800c05c0.mdio--1
+PA=0x1e
+IMP=8			# uplink/IMP port index in the VLAN membership bitmask
+
+# Guard the source: at build-time `package/install` runs `<init> enable` (via
+# /etc/rc.common) which executes this script top-to-bottom to read START; at that
+# point /lib/functions.sh is not in the assembly root -> a bare `.` aborts the
+# whole package/install. The UCI helpers from functions.sh are only needed by
+# start()/reload() at RUNTIME (where the file exists), so guard the source.
+[ -f /lib/functions.sh ] && . /lib/functions.sh
+
+# --- raw pseudo-PHY access (mdio-tools clause-22): page 0x10, addr 0x11, data 0x18/0x19 ---
+_m() { mdio "$BUS" "$PA" "$@" 2>/dev/null; }
+
+# 16-bit write: (page,reg) = val
+_w() {
+	_m 0x10 $(printf 0x%04x $((($1<<8)|1))) >/dev/null 2>&1
+	_m 0x18 $(printf 0x%04x $(($3&0xffff))) >/dev/null 2>&1
+	_m 0x11 $(printf 0x%04x $((($2<<8)|1))) >/dev/null 2>&1
+}
+# 32-bit write: DATA0=low16, DATA1=high16, then trigger
+_w32() {
+	_m 0x10 $(printf 0x%04x $((($1<<8)|1))) >/dev/null 2>&1
+	_m 0x18 $(printf 0x%04x $(($3&0xffff))) >/dev/null 2>&1
+	_m 0x19 $(printf 0x%04x $((($3>>16)&0xffff))) >/dev/null 2>&1
+	_m 0x11 $(printf 0x%04x $((($2<<8)|1))) >/dev/null 2>&1
+}
+# 16-bit read: (page,reg) -> stdout 0xhhhh
+_r() {
+	_m 0x10 $(printf 0x%04x $((($1<<8)|1))) >/dev/null 2>&1
+	_m 0x11 $(printf 0x%04x $((($2<<8)|2))) >/dev/null 2>&1
+	_m 0x18
+}
+
+# In the LAN 5-8 DSA build (#48) the in-kernel b53 driver owns the chip. It caches
+# the pseudo-PHY page, so any MDIO access from here would move that page under it
+# and send its next register access to the wrong page: keep off the chip then.
+_kernel_owned() { ls /sys/bus/mdio_bus/drivers/bcm53xx 2>/dev/null | grep -q ':1e$'; }
+
+_wait_id() {
+	local i=0
+	while [ $i -lt 30 ]; do
+		id=$(_r 0x02 0x30)		# DEVICE_ID (page 0x02, reg 0x30) = 0x5075
+		[ "$id" = "0x5075" ] && return 0
+		i=$((i+1)); sleep 1
+	done
+	return 1
+}
+
+# stock ext_switch_init forwarding config (identical to the proven DUMB baseline)
+_dumb_base() {
+	_w 0x00 0x0b 0x03	# SWITCH_MODE = MANAGE_MODE|SW_FWDG_EN
+	_w 0x02 0x00 0x80	# GLOBAL_CONFIG = ENABLE_MII_PORT (IMP on)
+	_w 0x02 0x03 0x00	# BRCM_HDR = 0 (raw 802.1Q frames on the trunk)
+	_w 0x00 0x08 0x1c	# PORT_CTRL(IMP) = RX BCST|MCST|UCST (flood to IMP)
+	_w 0x00 0x0e 0x8b	# IMP Port State Override = MII_SW_OR|LINK|1000|FDX
+	local d; d=$(_r 0x00 0x60); _w 0x00 0x60 $(( ${d:-0} | 1 ))	# RGMII TXCLK delay
+}
+
+# A limit in Mb/s from the config: 1..1000, anything else means no limit.
+_mbps() {
+	case "$1" in
+	""|*[!0-9]*) return 0 ;;
+	esac
+	[ "$1" -ge 1 ] && [ "$1" -le 1000 ] && echo "$1"
+}
+
+# Mb/s -> rate count (data sheet table 2, absolute mode), rounded up to the next step
+_rate_count() {
+	if [ "$1" -eq 1 ]; then
+		echo 16
+	elif [ "$1" -le 100 ]; then
+		echo $(( $1 + 27 ))
+	else
+		echo $(( ($1 + 7) / 8 + 115 ))
+	fi
+}
+
+# Limits of one port. Not the layout of PAGE_BSS in the SDK's bcmmii.h, which this chip
+# accepts and ignores, but the one of its bcmmii_xtn.h (tested per bit, 2026-11-05):
+#   page 0x41, 0x10+4*port: bucket 0 rate 7:0, size 10:8; bucket 1 rate 18:11, size 21:19;
+#                           enable b22 and b23; absolute rate mode b29 and b30
+#   page 0x41, 0x34+2*port: packet types of bucket 0 in 6:0, of bucket 1 in 14:8, b15 = count
+#                           the IFG. Types: 0x01 known unicast, 0x02 known multicast,
+#                           0x04 reserved MAC, 0x08 broadcast, 0x10 unknown multicast,
+#                           0x20 unknown unicast, 0x40 reserved
+#   page 0x47, 0x00+4*port: egress rate in 64 kb/s; 0x30+4*port: burst in 64 B; 0xe6: enable
+# Bucket 0 suppresses storms, bucket 1 limits everything. The buckets drop, which TCP takes
+# badly at a small size: bucket 1 gets the largest one. Only the egress limit can queue.
+_limits_program() {
+	local dev=$1 storm=$2 rate_in=$3 rate_out=$4 rate types=0 en
+
+	rate=$(( 0x60000000 | (0x10 << 11) | 0x10 ))
+	if [ -n "$storm" ]; then
+		rate=$(( (rate & ~0xff) | $(_rate_count "$storm") | (3 << 8) | (1 << 22) ))
+		types=$(( types | 0x38 ))
+	fi
+	if [ -n "$rate_in" ]; then
+		rate=$(( (rate & ~(0xff << 11)) | ($(_rate_count "$rate_in") << 11) | (7 << 19) | (1 << 23) ))
+		types=$(( types | (0x7f << 8) | 0x8000 ))
+	fi
+	_w32 0x41 $(( 0x10 + 4*dev )) "$rate"
+	_w 0x41 $(( 0x34 + 2*dev )) "$types"
+
+	en=$(_r 0x47 0xe6)
+	if [ -n "$rate_out" ]; then
+		_w32 0x47 $(( 4*dev )) $(( rate_out * 1000 / 64 ))
+		_w32 0x47 $(( 0x30 + 4*dev )) 4096
+		_w 0x47 0xe6 $(( ${en:-0} | (1 << dev) ))
+	else
+		_w 0x47 0xe6 $(( ${en:-0} & ~(1 << dev) ))
+		_w32 0x47 $(( 4*dev )) 0
+		_w32 0x47 $(( 0x30 + 4*dev )) 0
+	fi
+}
+
+# per-port callback: power the downstream PHY, record dev:pvid:enabled
+PLIST=""
+TLIST=""
+PROT=0
+_port_cb() {
+	local cfg=$1 dev pvid en tagged v prot storm rate_in rate_out
+	config_get dev "$cfg" dev
+	config_get pvid "$cfg" pvid 1
+	config_get_bool en "$cfg" enabled 1
+	config_get tagged "$cfg" tagged ""
+	[ -n "$dev" ] || return 0
+	config_get_bool prot "$cfg" protected 0
+	config_get storm "$cfg" storm ""
+	config_get rate_in "$cfg" rate_in ""
+	config_get rate_out "$cfg" rate_out ""
+	[ "$prot" = 1 ] && PROT=$(( PROT | (1<<dev) ))
+	_limits_program "$dev" "$(_mbps "$storm")" "$(_mbps "$rate_in")" "$(_mbps "$rate_out")"
+	# The PHY of port N answers at MDIO address N (test T-B0: ID 0xae02:0x5350
+	# at 0-3); its pages cannot be reached through the pseudo-PHY (data sheet
+	# 4.6.4: writing page 0x10+N only latched "Prohibit Access"). Only the
+	# power-down bit (BMCR 11) changes, so a speed set on the Ports page
+	# (ax6000-ports) survives a reload.
+	local bmcr
+	bmcr=$(mdio "$BUS" "$dev" 0x00 2>/dev/null)
+	if [ -n "$bmcr" ]; then
+		if [ "$en" = 1 ]; then
+			[ $(( bmcr & 0x0800 )) != 0 ] && mdio "$BUS" "$dev" 0x00 \
+				"$(printf 0x%04x $(( (bmcr & ~0x0800) | ((bmcr & 0x1000) ? 0x0200 : 0) )))" >/dev/null 2>&1
+		else
+			mdio "$BUS" "$dev" 0x00 "$(printf 0x%04x $(( bmcr | 0x0800 )))" >/dev/null 2>&1
+		fi
+	fi
+	PLIST="$PLIST $dev:$pvid:$en"
+	# VLANs this port also carries, with their tag kept (a trunk to an AP or a
+	# second switch); a disabled port carries none
+	[ "$en" = 1 ] && for v in $tagged; do
+		case "$v" in
+		*[!0-9]*|"") logger -t bcm53134 "bad tagged VLAN '$v' on port $dev, ignored"; continue ;;
+		esac
+		[ "$v" -ge 1 ] && [ "$v" -le 4094 ] || continue
+		[ "$v" = "$pvid" ] || TLIST="$TLIST $dev:$v"
+	done
+}
+
+# program the 802.1Q VLAN table + per-port default tags
+_vlan_program() {
+	local native=$1 vids v tok dev rest pvid en members untag entry j a
+	# start from an empty table: a VLAN taken off every port must not stay behind
+	_w 0x05 0x80 0x82		# VT_ACCESS = START|CLEAR
+	j=0; while [ $j -lt 10 ]; do
+		a=$(_r 0x05 0x80); [ $(( ${a:-0} & 0x80 )) -eq 0 ] && break; j=$((j+1))
+	done
+	vids=$( (for tok in $PLIST; do
+			en=${tok##*:}; [ "$en" = 1 ] || continue
+			rest=${tok#*:}; echo "${rest%:*}"
+		done; for tok in $TLIST; do echo "${tok#*:}"; done) | sort -un)
+	for v in $vids; do
+		members=$((1<<IMP)); untag=0
+		for tok in $PLIST; do
+			dev=${tok%%:*}; rest=${tok#*:}; pvid=${rest%:*}; en=${rest##*:}
+			[ "$en" = 1 ] || continue
+			[ "$pvid" = "$v" ] || continue
+			members=$(( members | (1<<dev) ))
+			untag=$(( untag | (1<<dev) ))
+		done
+		for tok in $TLIST; do
+			[ "${tok#*:}" = "$v" ] && members=$(( members | (1<<${tok%%:*}) ))
+		done
+		[ "$v" = "$native" ] && untag=$(( untag | (1<<IMP) ))	# native = untagged on uplink
+		entry=$(( (untag<<9) | members ))
+		_w   0x05 0x81 "$v"		# VT_INDEX
+		_w32 0x05 0x83 "$entry"		# VT_ENTRY = (untag<<9)|members
+		_w   0x05 0x80 0x80		# VT_ACCESS = START|WRITE
+		j=0; while [ $j -lt 5 ]; do
+			a=$(_r 0x05 0x80); [ $(( ${a:-0} & 0x80 )) -eq 0 ] && break; j=$((j+1))
+		done
+	done
+	# per-port default tag (PVID): page 0x34, reg (0x10 + 2*port)
+	for tok in $PLIST; do
+		dev=${tok%%:*}; rest=${tok#*:}; pvid=${rest%:*}
+		_w 0x34 $((0x10 + 2*dev)) "$pvid"
+	done
+	_w 0x34 $((0x10 + 2*IMP)) "$native"	# uplink PVID = native
+}
+
+# Forget the learned addresses after a change, or frames keep going where a device
+# no longer is until the entry ages out (b53_flush_arl: FAST_AGE_CTRL on page 0x00).
+_arl_flush() {
+	local j=0 a
+
+	_w 0x00 0x88 0x82		# DONE|DYNAMIC: age the dynamic entries now
+	while [ $j -lt 10 ]; do
+		a=$(_r 0x00 0x88); [ $(( ${a:-0} & 0x80 )) -eq 0 ] && break; j=$((j+1))
+	done
+	_w 0x00 0x88 0x02		# back to the default
+}
+
+# enable/disable 802.1Q (mirrors b53_enable_vlan for this chip family)
+_vlan_enable() {
+	local on=$1 filter=$2 reg
+	if [ "$on" = 1 ]; then
+		reg=$(_r 0x34 0x00); _w 0x34 0x00 $(( ${reg:-0} | 0xe0 ))		# VC0: VLAN_EN|VID_CHK|VID_HASH_VID
+		reg=$(_r 0x34 0x01); _w 0x34 0x01 $(( (${reg:-0} & ~0x04) | 0x08 ))	# VC1: -MCST_FWD +MCST_UNTAG
+		_w 0x34 0x03 0x0000							# VLAN_CTRL3 = 0
+		if [ "$filter" = 1 ]; then
+			reg=$(_r 0x34 0x05); _w 0x34 0x05 $(( (${reg:-0} & ~0xc0) | 0x40 ))	# VC4: ING_VID_VIO_DROP
+			reg=$(_r 0x34 0x06); _w 0x34 0x06 $(( (${reg:-0} & ~0x04) | 0x08 ))	# VC5: -FFF +DROP_VTABLE_MISS
+		else
+			reg=$(_r 0x34 0x05); _w 0x34 0x05 $(( (${reg:-0} & ~0xc0) | 0x80 ))	# VC4: NO_ING_VID_CHK
+			reg=$(_r 0x34 0x06); _w 0x34 0x06 $(( ${reg:-0} & ~0x0c ))		# VC5: -FFF -DROP_VTABLE_MISS
+		fi
+	else
+		reg=$(_r 0x34 0x00); _w 0x34 0x00 $(( ${reg:-0} & ~0xe0 ))		# clear VLAN_EN|VID_CHK|VID_HASH
+	fi
+}
+
+# Port mirroring. Registers live on the management page (0x02) - the same page
+# whose DEVICE_ID reads 0x5075 here, which is how the page number is confirmed
+# rather than assumed. Offsets from the in-kernel b53 driver (b53_regs.h):
+#   0x10 MIR_CAP_CTL  bit15 = enable, bit14 = block non-mirrored, bits 0-3 = the
+#                     port copies are sent to
+#   0x12 IG_MIR_CTL   bitmask of ports mirrored on ingress
+#   0x1c EG_MIR_CTL   bitmask of ports mirrored on egress
+#
+# Checked 2026-11-05 through the Runner: what leaves the uplink reached socket 7
+# (its TX count followed the traffic). The ingress mask has not been checked. In the
+# WAN build without the Runner the 53134 has no path to the CPU, so nothing to copy.
+_mirror_program() {
+	local cap="$1" ing="$2" eg="$3"
+
+	if [ -z "$cap" ] || [ "$cap" = "off" ]; then
+		_w 0x02 0x10 0x0000
+		_w 0x02 0x12 0x0000
+		_w 0x02 0x1c 0x0000
+		return 0
+	fi
+
+	_w 0x02 0x12 $(( ing & 0x1ff ))
+	_w 0x02 0x1c $(( eg & 0x1ff ))
+	# bit15 enable; leave bit14 clear so traffic still forwards normally -
+	# blocking non-mirrored frames turns the switch into a tap and would be a
+	# nasty surprise from a checkbox.
+	_w 0x02 0x10 $(( 0x8000 | (cap & 0xf) ))
+}
+
+# Jumbo frames, page 0x40: 0x01 = per-port enable mask (32 bit, bit24 also
+# enables jumbo at 10/100 - gigabit is always allowed), 0x05 = max frame size,
+# valid 1518..9724 per the driver's own limits.
+_jumbo_program() {
+	local on="$1" size="$2"
+
+	[ "$size" -ge 1518 ] 2>/dev/null || size=1518
+	[ "$size" -le 9724 ] 2>/dev/null || size=9724
+
+	if [ "$on" = 1 ]; then
+		# All four downstream ports plus the IMP uplink, or frames would be
+		# accepted on one side and dropped on the other.
+		_w32 0x40 0x01 $(( 0x01000000 | 0x0f | (1 << IMP) ))
+		_w 0x40 0x05 "$size"
+	else
+		_w32 0x40 0x01 0
+	fi
+}
+
+_apply() {
+	_kernel_owned && { logger -t bcm53134 "driven by the b53 driver (DSA build), not touched"; return 0; }
+	command -v mdio >/dev/null 2>&1 || { logger -t bcm53134 "mdio-tools missing"; return 0; }
+	_wait_id || { logger -t bcm53134 "53134 not found (id=$id)"; return 0; }
+
+	_dumb_base
+
+	config_load bcm53134
+	local enabled vlan native filter
+	config_get_bool enabled globals enabled 1
+	[ "$enabled" = 1 ] || { logger -t bcm53134 "disabled in config"; return 0; }
+	config_get vlan   globals vlan 0
+	config_get native globals native 1
+	config_get_bool filter globals filter 0
+
+	PLIST=""
+	TLIST=""
+	PROT=0
+	config_foreach _port_cb port
+	# protected ports do not talk to each other, only to the others and the uplink
+	_w 0x00 0x24 "$PROT"
+
+	if [ "$vlan" = 1 ]; then
+		_vlan_program "$native"
+		_vlan_enable 1 "$filter"
+		logger -t bcm53134 "SMART 802.1Q on (native=$native filter=$filter):$PLIST${TLIST:+ tagged:$TLIST}"
+	else
+		_vlan_enable 0
+		logger -t bcm53134 "DUMB flat L2 (vlan off):$PLIST"
+	fi
+	_arl_flush
+
+	local mirror_to mirror_ing mirror_eg jumbo jumbo_size
+	config_get mirror_to  globals mirror_to ""
+	config_get mirror_ing globals mirror_ingress 0
+	config_get mirror_eg  globals mirror_egress 0
+	_mirror_program "$mirror_to" "$mirror_ing" "$mirror_eg"
+	[ -n "$mirror_to" ] && [ "$mirror_to" != "off" ] &&
+		logger -t bcm53134 "mirror -> port $mirror_to (ingress mask $mirror_ing, egress mask $mirror_eg)"
+
+	config_get_bool jumbo globals jumbo 0
+	config_get jumbo_size globals jumbo_size 9000
+	_jumbo_program "$jumbo" "$jumbo_size"
+	[ "$jumbo" = 1 ] && logger -t bcm53134 "jumbo frames on, max $jumbo_size B"
+
+	return 0
+}
+
+boot()           { start; }
+start()          { _apply; }
+reload_service() { _apply; }
+stop() {
+	# revert to flat L2 (disable 802.1Q); forwarding base stays up
+	_kernel_owned && return 0
+	command -v mdio >/dev/null 2>&1 || return 0
+	_vlan_enable 0
+	_w 0x00 0x24 0
+	local dev
+	for dev in 0 1 2 3; do _limits_program "$dev"; done
+}

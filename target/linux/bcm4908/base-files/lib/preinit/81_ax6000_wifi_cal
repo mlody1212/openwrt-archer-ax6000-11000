@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# This unit's MACs and factory WiFi calibration in the radio NVRAM, before
+# brcmfmac reads it (see /lib/ax6000/wifi-cal.sh). After mount_root, so the
+# file lands in the overlay; in a subshell, to keep preinit's namespace clean.
+
+ax6000_wifi_cal() {
+	[ -r /lib/ax6000/wifi-cal.sh ] || return 0
+	( . /lib/ax6000/wifi-cal.sh && wifi_cal_apply )
+}
+
+boot_hook_add preinit_main ax6000_wifi_cal

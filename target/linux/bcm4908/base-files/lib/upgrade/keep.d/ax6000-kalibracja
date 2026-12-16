@@ -1,0 +1,4 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# this unit's tp_data files, for a unit whose tp_data lost them (lib/ax6000/tp-data.sh)
+/etc/ax6000-kalibracja/

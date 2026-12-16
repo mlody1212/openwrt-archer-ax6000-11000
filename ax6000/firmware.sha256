@@ -1,0 +1,10 @@
+# SHA-256 of the vendor firmware files this branch builds with (ax6000/FIRMWARE.md).
+# ax6000/scripts/install-firmware.sh copies each file only when its hash matches.
+b9caeefda409b7a4c351b71aebae4dc8d196b3b46fe7b55b04aee728ab2cc8c0  package/firmware/bcm43684-firmware/files/brcmfmac43684-pcie.bin
+07295ba6d04e94099ebae5894b98b3cfb277702e46bfc8489b518d28455369c0  package/firmware/bcm43684-firmware/files/brcmfmac43684-pcie.multidev.txt
+026408a3ba8c290a7eb322ff3688389a0d4449b6b25c3ed33ad78f1301ae0d37  package/firmware/bcm5499x-firmware/files/bcm5499x-b0.bin
+c2d79d350d417f9f75defef432f798bc16ab1ec3be4b8eff11b6bc96fe71ad02  package/firmware/bcm5499x-firmware/files/bcm5499x-a0.bin
+9445a56f64114dd31e3ac4708831cb0271c92771a0ad9f39604d874d55d56946  package/firmware/bcm20704-firmware/files/BCM.tplink,archer-ax6000-v1.hcd
+944b7112c25b9cd4c75ad4f6138ed6a40baa07cc98f5cfac38c35e44dcaa07a3  package/kernel/bcm63xx-cfe/files/tplink,archer-ax6000-v1/cferam.000
+a701728970150013111726eca5a193d39bbd8f5a5739467aac68face2ebfa3c6  package/firmware/bcm43684-firmware/files/brcmfmac43684-pcie.ax11000.multidev.txt
+df14f03cebff130dc1f0e96c8366a2357e7b15df8560b0cce2686ac907886540  package/kernel/bcm63xx-cfe/files/tplink,archer-ax11000-v1/cferam.000

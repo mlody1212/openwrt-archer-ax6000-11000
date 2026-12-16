@@ -1,0 +1,7 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# Reset button (KEY_RESTART) -> uci-configurable action (task #49).
+. /lib/functions.sh
+config_load buttons
+. /etc/rc.button/dispatch reset

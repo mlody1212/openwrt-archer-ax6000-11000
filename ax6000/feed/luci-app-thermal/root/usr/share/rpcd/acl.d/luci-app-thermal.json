@@ -1,0 +1,10 @@
+{
+	"luci-app-thermal": {
+		"description": "Read router temperature sensors",
+		"read": {
+			"file": {
+				"/usr/bin/temp-info": [ "exec" ]
+			}
+		}
+	}
+}

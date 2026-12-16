@@ -1,0 +1,49 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sat, 03 Oct 2026 16:30:00 +0200
+Subject: [PATCH] net: dsa: b53: allow Broadcom tags when stacked (opt-in)
+
+b53_can_enable_brcm_tags() refuses Broadcom tags whenever the conduit is a
+user port of another Broadcom-tagged switch and falls back to
+DSA_TAG_PROTO_NONE, which leaves the ports of the lower switch without a
+data path.
+
+On the TP-Link Archer AX6000 v1 and AX11000 v1 the BCM53134S hangs off SF2
+port 7 of the BCM4908 over RGMII. That port is a plain user port with the
+Broadcom header disabled, so the 53134 tag passes SF2 as payload and DSA
+strips one tag per switch tree (two trees, the 53134 one with SF2 port 7 as
+conduit; net/dsa supports stacking). A frame captured on such a link shows
+both tags in a row.
+
+Let a board opt in with the "brcm,stacked-brcm-tags" device tree property;
+without it nothing changes.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+
+--- a/drivers/net/dsa/b53/b53_common.c
++++ b/drivers/net/dsa/b53/b53_common.c
+@@ -27,6 +27,7 @@
+ #include <linux/platform_data/b53.h>
+ #include <linux/phy.h>
+ #include <linux/phylink.h>
++#include <linux/property.h>
+ #include <linux/etherdevice.h>
+ #include <linux/if_bridge.h>
+ #include <linux/if_vlan.h>
+@@ -2539,6 +2540,16 @@ static bool b53_can_enable_brcm_tags(str
+ 	switch (tag_protocol) {
+ 	case DSA_TAG_PROTO_BRCM:
+ 	case DSA_TAG_PROTO_BRCM_PREPEND:
++		/* A board can wire this switch behind a plain user port of the
++		 * Broadcom-tagged one, whose own Broadcom header stays off: the
++		 * inner tag then travels as payload and each DSA tree strips its
++		 * own. Such a board says so in its device tree.
++		 */
++		if (device_property_read_bool(ds->dev, "brcm,stacked-brcm-tags")) {
++			dev_info(ds->dev,
++				 "Port %d: nested Broadcom tags enabled\n", port);
++			break;
++		}
+ 		dev_warn(ds->dev,
+ 			 "Port %d is stacked to Broadcom tag switch\n", port);
+ 		ret = false;

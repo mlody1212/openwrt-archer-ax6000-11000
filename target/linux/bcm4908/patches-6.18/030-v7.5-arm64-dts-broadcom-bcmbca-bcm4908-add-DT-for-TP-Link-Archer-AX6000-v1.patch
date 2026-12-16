@@ -1,0 +1,158 @@
+From 5922e72ae0d52c4776094ec1068993d1f1647697 Mon Sep 17 00:00:00 2001
+From: Kordian Chmielewski <kudzo51@gmail.com>
+Date: Wed, 2 Dec 2026 11:00:06 +0100
+Subject: [PATCH] arm64: dts: broadcom: bcmbca: bcm4908: Add DT for TP-Link
+ Archer AX6000 v1
+
+The TP-Link Archer AX6000 v1 is a router based on the BCM4908, with 1 GiB
+of RAM and 128 MiB of NAND. Describe its buttons, its USB ports, the four
+LAN sockets on the SoC's switch, and the bootloader and firmware
+partitions of its NAND.
+
+The case numbers these LAN sockets in the opposite order to the switch
+ports: socket 1 is port 3.
+
+Port 7 of the switch is left out: the crossbar can connect it to the
+SerDes, which leads to the 2.5G WAN PHY, or to the RGMII pins of the
+BCM53134S, and bcm_sf2 cannot route the SerDes yet.
+
+Signed-off-by: Kordian Chmielewski <kudzo51@gmail.com>
+Link: https://lore.kernel.org/r/20261202100006.157858-3-kudzo51@gmail.com
+Signed-off-by: Florian Fainelli <florian.fainelli@broadcom.com>
+---
+ arch/arm64/boot/dts/broadcom/bcmbca/Makefile  |   1 +
+ .../bcm4908-tplink-archer-ax6000-v1.dts       | 113 ++++++++++++++++++
+ 2 files changed, 114 insertions(+)
+ create mode 100644 arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-tplink-archer-ax6000-v1.dts
+
+diff --git a/arch/arm64/boot/dts/broadcom/bcmbca/Makefile b/arch/arm64/boot/dts/broadcom/bcmbca/Makefile
+index 9a8461d91c8c4b..2fe00776b59f2d 100644
+--- a/arch/arm64/boot/dts/broadcom/bcmbca/Makefile
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/Makefile
+@@ -5,6 +5,7 @@ dtb-$(CONFIG_ARCH_BCMBCA) += \
+ 				bcm4906-zyxel-ex3510b.dtb \
+ 				bcm4908-asus-gt-ac5300.dtb \
+ 				bcm4908-netgear-raxe500.dtb \
++				bcm4908-tplink-archer-ax6000-v1.dtb \
+ 				bcm94908.dtb \
+ 				bcm4912-asus-gt-ax6000.dtb \
+ 				bcm94912.dtb \
+diff --git a/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-tplink-archer-ax6000-v1.dts b/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-tplink-archer-ax6000-v1.dts
+new file mode 100644
+index 00000000000000..145e52e05ee4eb
+--- /dev/null
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-tplink-archer-ax6000-v1.dts
+@@ -0,0 +1,113 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
++
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/input.h>
++
++#include "bcm4908.dtsi"
++
++/ {
++	compatible = "tplink,archer-ax6000-v1", "brcm,bcm4908", "brcm,bcmbca";
++	model = "TP-Link Archer AX6000 v1";
++
++	memory@0 {
++		device_type = "memory";
++		reg = <0x00 0x00 0x00 0x40000000>;
++	};
++
++	gpio-keys-polled {
++		compatible = "gpio-keys-polled";
++		poll-interval = <100>;
++
++		key-led {
++			label = "LED";
++			linux,code = <KEY_LIGHTS_TOGGLE>;
++			gpios = <&gpio0 22 GPIO_ACTIVE_LOW>;
++		};
++
++		key-wps {
++			label = "WPS";
++			linux,code = <KEY_WPS_BUTTON>;
++			gpios = <&gpio0 23 GPIO_ACTIVE_LOW>;
++		};
++
++		key-restart {
++			label = "Reset";
++			linux,code = <KEY_RESTART>;
++			gpios = <&gpio0 26 GPIO_ACTIVE_LOW>;
++		};
++
++		key-wifi {
++			label = "WiFi";
++			linux,code = <KEY_RFKILL>;
++			gpios = <&gpio0 30 GPIO_ACTIVE_LOW>;
++		};
++	};
++};
++
++&usb_phy {
++	brcm,ioc = <1>;
++	brcm,ipp = <1>;
++	status = "okay";
++};
++
++&ehci {
++	status = "okay";
++};
++
++&ohci {
++	status = "okay";
++};
++
++&xhci {
++	status = "okay";
++};
++
++&ports {
++	port@0 {
++		label = "lan4";
++	};
++
++	port@1 {
++		label = "lan3";
++	};
++
++	port@2 {
++		label = "lan2";
++	};
++
++	port@3 {
++		label = "lan1";
++	};
++};
++
++&nand_controller {
++	status = "okay";
++};
++
++&nandcs {
++	nand-ecc-strength = <4>;
++	nand-ecc-step-size = <512>;
++	nand-on-flash-bbt;
++
++	partitions {
++		compatible = "brcm,bcm4908-partitions";
++		#address-cells = <1>;
++		#size-cells = <1>;
++
++		partition@0 {
++			label = "cferom";
++			reg = <0x0 0x100000>;
++			read-only;
++		};
++
++		partition@100000 {
++			compatible = "brcm,bcm4908-firmware";
++			reg = <0x100000 0x3900000>;
++		};
++
++		partition@3a00000 {
++			compatible = "brcm,bcm4908-firmware";
++			reg = <0x3a00000 0x3900000>;
++		};
++	};
++};

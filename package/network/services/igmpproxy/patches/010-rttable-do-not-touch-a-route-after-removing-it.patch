@@ -1,0 +1,26 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] rttable: do not touch a route after removing it
+
+internAgeRoute() removes a route that died of old age with
+removeRoute(), which frees it, and then still clears
+croute->ageVifBits: a write into freed memory. With many multicast
+sources on the upstream side (a network with mDNS and SSDP senders,
+"Too many origins for route" in the log) routes age out all the time,
+and igmpproxy ended with a segmentation fault within minutes, again
+and again, until procd stopped restarting it.
+
+Return right after the removal; the route was updated, as before.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/src/rttable.c
++++ b/src/rttable.c
+@@ -704,6 +704,8 @@ int internAgeRoute(struct RouteTable*  c
+ 
+             // No activity was registered within the timelimit, so remove the route.
+             removeRoute(croute);
++            // croute is freed now: nothing of it may be touched any more
++            return 1;
+         }
+         // Tell that the route was updated...
+         result = 1;

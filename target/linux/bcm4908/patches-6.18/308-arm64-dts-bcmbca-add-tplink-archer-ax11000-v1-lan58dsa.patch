@@ -1,0 +1,95 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sat, 03 Oct 2026 16:40:00 +0200
+Subject: [PATCH] arm64: dts: bcmbca: add TP-Link Archer AX11000 v1 LAN 5-8 DSA build
+
+The LAN 5-8 DSA build of the Archer AX6000 v1 (previous patch) for the
+AX11000 v1, which wires the BCM53134S the same way.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+
+--- a/arch/arm64/boot/dts/broadcom/bcmbca/Makefile
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/Makefile
+@@ -10,6 +10,7 @@ dtb-$(CONFIG_ARCH_BCMBCA) += \
+ 				bcm4908-tplink-archer-ax6000-v1.dtb \
+ 				bcm4908-tplink-archer-ax11000-v1.dtb \
+ 				bcm4908-tplink-archer-ax11000-v1-lan58.dtb \
++				bcm4908-tplink-archer-ax11000-v1-lan58dsa.dtb \
+ 				bcm94908.dtb \
+ 				bcm4912-asus-gt-ax6000.dtb \
+ 				bcm94912.dtb \
+--- /dev/null
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-tplink-archer-ax11000-v1-lan58dsa.dts
+@@ -0,0 +1,72 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
++/*
++ * TP-Link Archer AX11000 v1, LAN 5-8 DSA build (task #48): sockets 5-8 as the
++ * netdevs lan5..lan8. The BCM53134S is wired as on the Archer AX6000 v1, so this
++ * is the same change as bcm4908-tplink-archer-ax6000-v1-lan58dsa.dts, which
++ * explains it.
++ */
++
++#include "bcm4908-tplink-archer-ax11000-v1.dts"
++
++/ {
++	model = "TP-Link Archer AX11000 v1 (LAN 5-8 DSA)";
++};
++
++&ports {
++	sf2_port7: port@7 {
++		phy-mode = "rgmii-txid";
++		/delete-property/ phy-handle;
++		label = "extsw";
++
++		fixed-link {
++			speed = <1000>;
++			full-duplex;
++		};
++	};
++};
++
++&mdio {
++	switch@1e {
++		compatible = "brcm,bcm53134";
++		reg = <0x1e>;
++		/* tree 1: the SF2 is tree 0 (dsa,member <0 0>) */
++		dsa,member = <1 0>;
++		brcm,stacked-brcm-tags;
++
++		ethernet-ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			port@0 {
++				reg = <0>;
++				label = "lan5";
++			};
++
++			port@1 {
++				reg = <1>;
++				label = "lan6";
++			};
++
++			port@2 {
++				reg = <2>;
++				label = "lan7";
++			};
++
++			port@3 {
++				reg = <3>;
++				label = "lan8";
++			};
++
++			port@8 {
++				reg = <8>;
++				ethernet = <&sf2_port7>;
++				phy-mode = "rgmii-txid";
++
++				fixed-link {
++					speed = <1000>;
++					full-duplex;
++				};
++			};
++		};
++	};
++};

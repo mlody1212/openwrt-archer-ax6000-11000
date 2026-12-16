@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# usteer (#101, a mesh of access points on a wired backhaul) comes with the full
+# profile switched off: on a single router it only duplicates ax6000-steer, which
+# stands aside while usteer runs. For a mesh, on every access point:
+#   uci set usteer.@usteer[-1].enabled=1; uci commit usteer; /etc/init.d/usteer restart
+# Done once per configuration (the marker survives sysupgrades with the settings
+# kept), so a usteer switched on later stays on.
+[ -f /etc/config/usteer ] || exit 0
+[ "$(uci -q get usteer.@usteer[-1].ax6000_default)" = 1 ] && exit 0
+uci -q batch <<-EOT
+	set usteer.@usteer[-1].ax6000_default='1'
+	set usteer.@usteer[-1].enabled='0'
+	commit usteer
+EOT
+exit 0

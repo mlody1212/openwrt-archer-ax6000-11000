@@ -1,0 +1,14 @@
+{
+	"admin/network/guest": {
+		"title": "Guest network",
+		"order": 16,
+		"action": {
+			"type": "view",
+			"path": "guest"
+		},
+		"depends": {
+			"acl": [ "luci-app-guest" ],
+			"uci": { "wireless": true }
+		}
+	}
+}

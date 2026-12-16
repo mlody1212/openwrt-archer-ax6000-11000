@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# ax6000-rejestrator (task #107): the clock can be trusted once busybox ntpd has
+# stepped it or reported a stratum (it does so only when synchronised, as the
+# dnsmasq handler assumes too). From then on the logger names its directories by
+# date instead of by session (the router has no RTC).
+
+case "$ACTION" in
+step|stratum)
+	mkdir -p /tmp/ax6000-rejestrator
+	touch /tmp/ax6000-rejestrator/czas-ok
+	;;
+esac

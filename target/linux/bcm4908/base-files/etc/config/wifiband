@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# Per-device band pinning (task #75).
+#
+# Forces a station onto 2.4 GHz or 5 GHz by refusing it on the other band. Works
+# with a single shared SSID - the client sees both radios, gets turned away on
+# one of them and settles on the other.
+#
+# Off by default: it kicks stations, and that should never be a surprise on a
+# fresh flash.
+#
+# 'interval' is how often the bans are re-armed, in seconds. They live in
+# hostapd's memory and are lost when it restarts, so this doubles as recovery
+# after a wifi reload.
+
+config wifiband 'global'
+	option enabled '0'
+	option interval '600'
+
+# One block per device. 'band' is 2g or 5g and means "keep it here".
+#
+#config device
+#	option name 'phone'
+#	option mac 'aa:bb:cc:dd:ee:ff'
+#	option band '5g'
+#	option enabled '1'

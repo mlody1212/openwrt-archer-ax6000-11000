@@ -1,0 +1,76 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Wed, 01 Jan 2025 00:00:00 +0000
+Subject: [PATCH] net: dsa: bcm_sf2: fix BCM4908 crossbar SerDes/HSGMII routing
+
+The BCM4908 crossbar has three external port options for internal port 7:
+  CROSSBAR_BCM4908_EXT_SERDES (0): SerDes / HSGMII — for external PHYs
+                                   like the BCM54991E 2.5G WAN PHY
+  CROSSBAR_BCM4908_EXT_GPHY4  (1): internal GPHY 4 (phy12)
+  CROSSBAR_BCM4908_EXT_RGMII  (2): RGMII — for external switches
+
+The SerDes path was disabled with `if (0) /* FIXME */`. Replace the
+placeholder with a proper check: route to SerDes when port 7 is
+configured with an 802.3z interface mode (2500base-x, 1000base-x) or
+SGMII.
+
+This enables WAN port operation on boards like the TP-Link Archer AX6000
+v1, which connects a BCM54991E 2.5G PHY to the BCM4908 through the SerDes
+(device tree phy-mode "sgmii"; the PHY can switch it to 2500base-x).
+
+Two more changes are needed before traffic passes:
+
+- Park INT_RUNNER on the unused RGMII. The bootloader leaves the Runner's
+  internal port on EXT_SERDES as well, and with INT_P7 there too both
+  internal ports drive the SerDes TX: the WAN received, but everything it
+  sent was corrupted (crossbar register 0x0 -> 0x8).
+- Handle SPEED_2500 in the port MAC speed setting. 2500BASE-X is an
+  up-clocked 1000BASE-X, so the MAC takes the 1000 setting; without the
+  case it fell through to 10 Mbit/s and nothing passed at 2.5G.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+
+--- a/drivers/net/dsa/bcm_sf2.c
++++ b/drivers/net/dsa/bcm_sf2.c
+@@ -520,9 +520,18 @@ static void bcm_sf2_crossbar_setup(struct bcm_sf2_priv *priv)
+ 	case BCM4908_DEVICE_ID:
+ 		shift = CROSSBAR_BCM4908_INT_P7 * priv->num_crossbar_ext_bits;
+ 		reg &= ~(mask << shift);
+-		if (0) /* FIXME */
++		if (phy_interface_mode_is_8023z(priv->port_sts[7].mode) ||
++		    priv->port_sts[7].mode == PHY_INTERFACE_MODE_SGMII) {
+ 			reg |= CROSSBAR_BCM4908_EXT_SERDES << shift;
+-		else if (priv->int_phy_mask & BIT(7))
++			/* Stock leaves INT_RUNNER mapped to EXT_SERDES; with INT_P7 now
++			 * also on the SerDes BOTH internal ports drive the WAN serdes TX
++			 * and our egress is corrupted (RX still works — the read side).
++			 * Park INT_RUNNER on the unused RGMII so only INT_P7 owns the WAN
++			 * serdes (2026-07-10, WAN-TX root cause). */
++			shift = CROSSBAR_BCM4908_INT_RUNNER * priv->num_crossbar_int_ports;
++			reg &= ~(mask << shift);
++			reg |= CROSSBAR_BCM4908_EXT_RGMII << shift;
++		} else if (priv->int_phy_mask & BIT(7))
+ 			reg |= CROSSBAR_BCM4908_EXT_GPHY4 << shift;
+ 		else if (phy_interface_mode_is_rgmii(priv->port_sts[7].mode))
+ 			reg |= CROSSBAR_BCM4908_EXT_RGMII << shift;
+@@ -538,7 +547,7 @@ static void bcm_sf2_crossbar_setup(struct bcm_sf2_priv *priv)
+ 	for (i = 0; i < priv->num_crossbar_int_ports; i++) {
+ 		shift = i * priv->num_crossbar_ext_bits;
+ 
+-		dev_dbg(dev, "crossbar int port #%d - ext port #%d\n", i,
++		dev_info(dev, "crossbar int port #%d - ext port #%d\n", i,
+ 			(reg >> shift) & mask);
+ 	}
+ }
+@@ -879,6 +888,11 @@ static void bcm_sf2_sw_mac_link_up(struct phylink_config *config,
+ 	}
+ 
+ 	switch (speed) {
++	case SPEED_2500:
++		/* 2500BASE-X is up-clocked 1000BASE-X: the SerDes supplies the 2.5x
++		 * clock and the port MAC uses the 1000 speed setting. Without this case
++		 * SPEED_2500 falls through to SPDSTS_10 (10M) so the port MAC clocks at
++		 * 10 Mbps while the link is 2.5G and no data passes (2026-07-10 WAN 2.5G). */
+ 	case SPEED_1000:
+ 		reg |= SPDSTS_1000 << SPEED_SHIFT;
+ 		break;

@@ -1,3 +1,15 @@
+# OpenWrt for the TP-Link Archer AX6000 v1 and Archer AX11000 v1
+
+This repository is OpenWrt with a port to the TP-Link Archer AX6000 v1 and Archer AX11000 v1 (Broadcom BCM4908),
+in its latest reasonably stable state (briefly tested, see ax6000/README.md). It holds source code only: no images
+and no vendor firmware. To build an image, start with [ax6000/README.md](ax6000/README.md). The port was made and
+tested in Denmark, so its Wi-Fi country is DK unless you change it. The documentation and the driver for the Runner
+(the packet accelerator) will follow later. Report problems with this port here, not to OpenWrt.
+
+Below is OpenWrt's own README.
+
+---
+
 ![OpenWrt logo](include/logo.png)
 
 OpenWrt Project is a Linux operating system targeting embedded devices. Instead

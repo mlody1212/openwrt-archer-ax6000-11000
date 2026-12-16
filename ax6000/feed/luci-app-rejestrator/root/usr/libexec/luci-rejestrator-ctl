@@ -1,0 +1,165 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+# Actions of the LuCI page of the long-run logger (ax6000-rejestrator, task #107).
+# usage: luci-rejestrator-ctl start | stop | restart | eject | share | unshare
+#   eject    stops the logger (its STOP record lands on the stick), unmounts the stick it writes to
+#            and starts the logger again; it writes to RAM until a stick is mounted again
+#            (plugging one in mounts it by itself, see /etc/uci-defaults/82_rejestrator_usb)
+#   share    for 5 minutes a small web server on the LAN address, port 8099, under a random key:
+#            a page with the files of the current directory to read in the browser and two
+#            archives (.tar.gz, this directory / all days) packed while they download, so they
+#            are always current and take no space; then the server and its files are gone
+#   unshare  ends the sharing before the 5 minutes are over
+
+# rpcd runs this with umask 077; the shared files have to be readable by others or uhttpd answers 403
+umask 022
+
+S=/etc/init.d/ax6000-rejestrator
+BIN=/usr/sbin/ax6000-rejestrator
+STATE=/tmp/ax6000-rejestrator
+SHARE=/tmp/rejestrator-share
+PORT=8099
+LIFE=300
+
+running() { pgrep -f "$BIN run" >/dev/null 2>&1; }
+
+wait_stopped() {	# procd stops the service asynchronously (TERM, then KILL after 10 s)
+	local i=0
+	while running && [ $i -lt 15 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	! running
+}
+
+share_stop() {	# [from-timer]
+	[ -s "$STATE/share.pid" ] && kill "$(cat "$STATE/share.pid")" 2>/dev/null
+	[ -z "$1" ] && [ -s "$STATE/share.timer" ] && kill "$(cat "$STATE/share.timer")" 2>/dev/null
+	rm -rf "$SHARE" "$STATE/share" "$STATE/share.pid" "$STATE/share.timer"
+}
+
+size() {	# bytes -> a short human size
+	awk -v b="$1" 'BEGIN { split("B kB MB GB", u, " "); i = 1; while (b >= 1024 && i < 4) { b /= 1024; i++ }
+		printf (i == 1 ? "%d %s" : "%.1f %s"), b, u[i] }'
+}
+
+share_page() {	# <dir> <until (s)> > index.html
+	local d="$1" day="${1##*/}" host f n
+	host="$(cat /proc/sys/kernel/hostname)"
+	cat <<EOF
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Logger files - $host</title>
+<style>
+body { font-family: sans-serif; margin: 1.5em; max-width: 60em; color: #222 }
+a.btn { display: inline-block; padding: .5em 1em; margin: 0 .5em .5em 0; background: #2a6f97; color: #fff; border-radius: 4px; text-decoration: none }
+table { border-collapse: collapse } td { padding: .25em 1.2em .25em 0 } small { color: #666 }
+</style></head><body>
+<h1>Long-run logger - $host</h1>
+<p>Shared until <b>$(date -d "@$2" +%H:%M:%S 2>/dev/null || echo "+5 min")</b> (5 minutes). Directory <b>$day</b>.</p>
+<p><a class="btn" href="get/today">Download $day (.tar.gz)</a><a class="btn" href="get/all">Download all days (.tar.gz)</a></p>
+<p><small>The archives are packed while they download, so they hold everything written up to that moment.</small></p>
+<h2>Files of $day</h2>
+<table>
+EOF
+	for f in "$d"/*; do
+		[ -f "$f" ] || continue
+		n="${f##*/}"
+		echo "<tr><td><a href=\"view/$n.txt\">$n</a></td><td>$(size "$(ls -ln "$f" | awk '{print $5}')")</td></tr>"
+	done
+	cat <<EOF
+</table>
+<p><small>MAC and IP addresses: $( [ "$(uci -q get ax6000-rejestrator.main.anonymize)" = 0 ] && echo "written as they are" || echo "hidden (a device appears as an alias such as dev-1a2b, the same until the router restarts)").</small></p>
+</body></html>
+EOF
+}
+
+share_start() {
+	local d root day ip tok base f until host
+	d="$(cat "$STATE/dir" 2>/dev/null)"
+	[ -n "$d" ] && [ -d "$d" ] || { echo "The logger has no directory yet."; exit 1; }
+	root="${d%/*}"; day="${d##*/}"
+	ip="$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address')"
+	[ -n "$ip" ] || { echo "The LAN has no IPv4 address."; exit 1; }
+	share_stop
+	tok="$(hexdump -n 8 -e '8/1 "%02x"' /dev/urandom)"
+	base="$SHARE/$tok"
+	mkdir -p "$base/view" "$base/get" || exit 1
+	host="$(cat /proc/sys/kernel/hostname)"
+	# CGI scripts of the temporary server: the archive is made while it downloads
+	cat > "$base/get/today" <<EOF
+#!/bin/sh
+echo "Content-Type: application/gzip"
+echo "Content-Disposition: attachment; filename=\"$host-logs-$day.tar.gz\""
+echo
+exec tar -C "$root" -czf - "$day"
+EOF
+	cat > "$base/get/all" <<EOF
+#!/bin/sh
+echo "Content-Type: application/gzip"
+echo "Content-Disposition: attachment; filename=\"$host-logs-all-\$(date +%Y%m%d-%H%M).tar.gz\""
+echo
+cd "$root" && exec tar -czf - *
+EOF
+	chmod 755 "$base/get/today" "$base/get/all"
+	# the files to read in the browser (.txt = shown as text)
+	for f in "$d"/*; do
+		[ -f "$f" ] && ln -s "$f" "$base/view/${f##*/}.txt"
+	done
+	until=$(( $(date +%s) + LIFE ))
+	share_page "$d" "$until" > "$base/index.html"
+	# no listing of $SHARE itself (it would show the key); only the LAN address
+	( uhttpd -f -p "$ip:$PORT" -h "$SHARE" -x "/$tok/get" -t 600 -D -n 4 -N 20 </dev/null >/dev/null 2>&1 &
+	  echo $! > "$STATE/share.pid" )
+	( sleep "$LIFE"; share_stop from-timer ) </dev/null >/dev/null 2>&1 &
+	echo $! > "$STATE/share.timer"
+	sleep 1
+	if ! kill -0 "$(cat "$STATE/share.pid" 2>/dev/null)" 2>/dev/null; then
+		share_stop
+		echo "The web server did not start (is port $PORT in use?)."
+		exit 1
+	fi
+	echo "http://$ip:$PORT/$tok/ $until" > "$STATE/share"
+	echo "Shared for 5 minutes: http://$ip:$PORT/$tok/"
+}
+
+case "$1" in
+start|restart)
+	"$S" "$1"
+	;;
+stop)
+	"$S" stop
+	wait_stopped || echo "The logger is still shutting down."
+	;;
+eject)
+	d="$(cat "$STATE/dir" 2>/dev/null)"
+	m="$(awk -v p="$d/" '$1 ~ "^/dev/" && index(p, $2 "/") == 1 && length($2) > best {
+		best = length($2); m = $2 } END { if (best) print m }' /proc/mounts)"
+	[ -n "$d" ] && [ -n "$m" ] || { echo "The logger is not writing to a USB stick."; exit 1; }
+	share_stop
+	"$S" stop
+	wait_stopped
+	sync
+	if umount "$m" 2>/dev/null || { sleep 2; sync; umount "$m"; }; then
+		echo "$m unmounted - the stick can be removed now. The logger writes to RAM until a stick is plugged in again."
+		"$S" start
+	else
+		echo "Could not unmount $m (still in use?). The logger was started again - do not remove the stick."
+		"$S" start
+		exit 1
+	fi
+	;;
+share)
+	share_start
+	;;
+unshare)
+	share_stop
+	echo "Sharing ended."
+	;;
+*)
+	echo "usage: $0 start | stop | restart | eject | share | unshare" >&2
+	exit 1
+	;;
+esac
+exit 0

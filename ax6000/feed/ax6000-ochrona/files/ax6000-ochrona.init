@@ -1,0 +1,23 @@
+#!/bin/sh /etc/rc.common
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# Attack protection like the stock firmware's - see /usr/sbin/ax6000-ochrona.
+# Before the firewall (START=19), which includes the rules generated here.
+
+START=18
+
+boot() {
+	/usr/sbin/ax6000-ochrona apply boot
+}
+
+start() {
+	/usr/sbin/ax6000-ochrona apply
+}
+
+reload() {
+	start
+}
+
+restart() {
+	start
+}

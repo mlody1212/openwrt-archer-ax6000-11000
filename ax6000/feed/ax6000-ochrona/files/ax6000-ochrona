@@ -1,0 +1,88 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Attack protection like the stock firmware's (Security > "Protection against
+# attacks"), off by default. Settings: /etc/config/ax6000-ochrona.
+#
+#   switch_filter  the switch of the BCM4908 drops malformed and scanning frames
+#                  in hardware, before they reach the CPU: IP LAND, TCP with the
+#                  source port as destination port, TCP NULL/XMAS scans with
+#                  sequence number 0, SYN+FIN, short TCP headers, TCP fragment
+#                  errors (DOS_CTRL 0x377; sysfs dos_filter of patch 778).
+#                  Left out on purpose: UDP same-port (mDNS 5353, NTP 123, IKE
+#                  500/4500 use it), ICMP fragments and long pings (MTU tests).
+#   wan_ping       answer ping from the WAN side (stock: "Ignore ping from WAN")
+#   icmp_flood     ping requests a second from one address on the WAN side, more
+#                  are dropped (0 = no limit)
+#   udp_flood      new UDP flows a second from one address on the WAN side (0 =
+#                  no limit)
+# SYN flood protection is the firewall's own (firewall.@defaults[0].synflood_protect,
+# on by default in OpenWrt).
+#
+# usage: ax6000-ochrona apply | status
+
+. /lib/functions.sh
+
+RUN=/var/run/ax6000-ochrona
+SAFE=0x377
+RESET=0x1
+
+dos_attr() {	# the switch's dos_filter attribute, empty without patch 778
+	ls /sys/bus/platform/drivers/brcm-sf2/*/dos_filter 2>/dev/null | head -n 1
+}
+
+nft_rules() {	# nft_rules <input|forward>: the rules of one chain
+	local chain=$1 v6
+	echo "# ax6000-ochrona ($chain): generated from /etc/config/ax6000-ochrona"
+	if [ "$chain" = input ] && [ "$wan_ping" = 0 ]; then
+		echo 'icmp type echo-request counter drop comment "!ax6000-ochrona: no ping from WAN"'
+		echo 'icmpv6 type echo-request counter drop comment "!ax6000-ochrona: no ping from WAN"'
+	fi
+	if [ "$icmp_flood" -gt 0 ] 2>/dev/null; then
+		echo "icmp type echo-request meter ax6000_icmp4_$chain { ip saddr limit rate over $icmp_flood/second burst $((icmp_flood * 2)) packets } counter drop comment \"!ax6000-ochrona: ICMP flood\""
+		echo "icmpv6 type echo-request meter ax6000_icmp6_$chain { ip6 saddr limit rate over $icmp_flood/second burst $((icmp_flood * 2)) packets } counter drop comment \"!ax6000-ochrona: ICMP flood\""
+	fi
+	if [ "$udp_flood" -gt 0 ] 2>/dev/null; then
+		echo "meta l4proto udp ct state new meter ax6000_udp4_$chain { ip saddr limit rate over $udp_flood/second burst $((udp_flood * 2)) packets } counter drop comment \"!ax6000-ochrona: UDP flood\""
+		echo "meta l4proto udp ct state new meter ax6000_udp6_$chain { ip6 saddr limit rate over $udp_flood/second burst $((udp_flood * 2)) packets } counter drop comment \"!ax6000-ochrona: UDP flood\""
+	fi
+}
+
+apply() {
+	local attr old
+	config_load ax6000-ochrona
+	config_get_bool switch_filter main switch_filter 0
+	config_get_bool wan_ping main wan_ping 1
+	config_get icmp_flood main icmp_flood 0
+	config_get udp_flood main udp_flood 0
+
+	attr=$(dos_attr)
+	if [ -n "$attr" ]; then
+		[ "$switch_filter" = 1 ] && echo $SAFE > "$attr" || echo $RESET > "$attr"
+	elif [ "$switch_filter" = 1 ]; then
+		logger -t ax6000-ochrona "switch_filter: this kernel has no dos_filter attribute"
+	fi
+
+	mkdir -p $RUN
+	old=$(cat $RUN/input_wan.nft $RUN/forward_wan.nft 2>/dev/null | md5sum)
+	nft_rules input > $RUN/input_wan.nft
+	nft_rules forward > $RUN/forward_wan.nft
+	[ "$old" = "$(cat $RUN/input_wan.nft $RUN/forward_wan.nft | md5sum)" ] || [ "$1" = boot ] ||
+		/etc/init.d/firewall reload >/dev/null 2>&1
+}
+
+status() {
+	local attr=$(dos_attr)
+	echo "switch filter: $([ -n "$attr" ] && cat "$attr" || echo 'not available (kernel without patch 778)') (0x377 = on, 0x0001 = off)"
+	echo "firewall SYN flood protection: $(uci -q get firewall.@defaults[0].synflood_protect || echo 1)"
+	echo "rules on the WAN side (packets dropped so far):"
+	nft list chain inet fw4 input_wan 2>/dev/null | grep 'ax6000-ochrona' | sed 's/^[[:space:]]*/  input:   /'
+	nft list chain inet fw4 forward_wan 2>/dev/null | grep 'ax6000-ochrona' | sed 's/^[[:space:]]*/  forward: /'
+}
+
+case "$1" in
+apply) apply "$2" ;;
+status|"") status ;;
+*) sed -n '3,25p' "$0"; exit 1 ;;
+esac

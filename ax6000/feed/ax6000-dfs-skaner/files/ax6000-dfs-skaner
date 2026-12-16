@@ -1,0 +1,363 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# 5 GHz channel analysis around radar detections.
+#
+# When the router leaves a DFS channel because of a radar, did the neighbouring
+# networks on the same channels leave too (a real radar) or did only we (a
+# false detection)? The service scans the band with the router's own access
+# point every INTERVAL seconds and keeps two hours of results in RAM. A radar
+# opens a case: the BEFORE minutes before it are saved, the band is scanned
+# every INTERVAL_RADAR seconds for AFTER minutes, then a report is written.
+#
+# usage: ax6000-dfs-skaner run | teraz | raport <case directory> | test-radar
+#   run          the service (procd)
+#   teraz        one scan now and the channel occupancy
+#   raport DIR   (re)write DIR/raport.txt from DIR/przed.csv and DIR/po.csv
+#   test-radar   open a case as if a radar was detected now (tests the chain)
+#
+# CSV (';'): time;epoch;bssid;ssid;freq;channel;width;center;low;high;signal_dBm
+#   bssid SELF   our access point: the channel and width it serves on
+#   low, high    the 20 MHz channels the network occupies (80+80: the first segment)
+#   width 8080   80+80 MHz
+#
+# Files: RAM ring /tmp/ax6000-dfs-skaner/skany.csv (2 h); per radar
+# <USB stick>/<dirname>/radar-YYYYmmdd-HHMMSS/: zdarzenie.txt (the trigger,
+# our channel before and after, the log lines), przed.csv, po.csv, raport.txt,
+# odrzucone.txt (scans the firmware refused, with the reason).
+#
+# A scan from the access point is refused (-52) while the scan core of the
+# BCM43684 runs a CAC in the background (zero-wait DFS, patch 749: about 60 s
+# after every start on a channel with radar channels, 10 min on 120-128, and on
+# every retry after a radar). Such a scan is not data: it is noted, the reason
+# taken from the driver's dfs_status, and tried again after RETRY seconds. The
+# state is read first, and while it tells of a CAC the scan is not even asked
+# for: the driver would log every refusal as an error.
+# The files keep the real BSSIDs and SSIDs of the neighbours: do not publish.
+
+. /lib/functions.sh
+
+config_load ax6000-dfs-skaner
+config_get INTERVAL main interval 1800
+config_get INTERVAL_RADAR main interval_radar 300
+config_get BEFORE main before_min 30
+config_get AFTER main after_min 60
+config_get IFACE main iface ''
+config_get RETRY main interval_retry 20
+config_get DIRNAME main dirname 'ax6000-logi/dfs'
+
+STATE=/tmp/ax6000-dfs-skaner
+RING=$STATE/skany.csv
+RING_S=7200
+mkdir -p "$STATE"
+
+now() { date '+%Y-%m-%d %H:%M:%S'; }
+ep() { date +%s; }
+log() { logger -t ax6000-dfs-skaner "$*"; }
+
+out_root() {	# the first writable USB/SD filesystem, else RAM
+	local m
+	for m in $(awk '$1 ~ "^/dev/(sd|mmcblk)" {print $2}' /proc/mounts); do
+		[ -w "$m" ] || continue
+		echo "$m/$DIRNAME"
+		return 0
+	done
+	echo "$STATE/dfs"
+}
+
+ap_5g() {	# the configured interface, else the first access point on 5 GHz
+	[ -n "$IFACE" ] && { echo "$IFACE"; return; }
+	iw dev 2>/dev/null | awk '
+		/Interface/ { i = $2 }
+		/type AP/ { ap[i] = 1 }
+		/channel [0-9]+ \(5[0-9][0-9][0-9]/ { f5[i] = 1 }
+		END { for (i in ap) if (f5[i]) { print i; exit } }'
+}
+
+self_line() {	# <iface>: our access point as a SELF line
+	iw dev "$1" info 2>/dev/null | awk -v t="$(now)" -v e="$(ep)" '
+		$1 == "channel" {
+			ch = $2; f = $3; gsub(/[(]/, "", f); w = 20; c1 = 0
+			for (i = 1; i <= NF; i++) {
+				if ($i == "width:") w = $(i + 1) + 0
+				if ($i == "center1:") c1 = $(i + 1) + 0
+			}
+			c = c1 ? (c1 - 5000) / 5 : ch
+			h = (w == 40) ? 2 : (w == 80) ? 6 : (w == 160) ? 14 : 0
+			printf "%s;%s;SELF;;%d;%d;%d;%d;%d;%d;0\n", t, e, f, ch, w, c, c - h, c + h
+		}'
+}
+
+dfs_busy() {	# <iface>: why the radio cannot scan now, if its DFS state tells
+	local phy
+	phy=$(cat "/sys/class/net/$1/phy80211/name" 2>/dev/null) || return 1
+	awk '/^cac_running: 1/ { print "CAC"; f = 1; exit }
+		/^dfs_ap_move: (IN_PROGRESS|MODE_SWITCH)/ { print "background CAC (zero-wait DFS)"; f = 1; exit }
+		/^core [0-9]+: [A-Z_]*CAC/ { print "background CAC (scan core " $3 ")"; f = 1; exit }
+		END { exit !f }' "/sys/kernel/debug/ieee80211/$phy/dfs_status" 2>/dev/null
+}
+
+scan_lines() {	# <iface>: one scan, a line per 5 GHz network; fails if the scan is refused
+	iw dev "$1" scan > "$STATE/iw.out" 2> "$STATE/iw.err" || return 1
+	awk -v t="$(now)" -v e="$(ep)" '
+	function flush(   ch, w, c, h) {
+		if (bss == "" || freq < 4900 || freq > 5900) { bss = ""; return }
+		ch = (freq - 5000) / 5; w = 20; c = ch
+		if (sec == "above") { w = 40; c = ch + 2 } else if (sec == "below") { w = 40; c = ch - 2 }
+		if (vw == 1) {
+			w = 80; c = s1
+			if (s2 > 0) {
+				if (s2 - s1 == 8 || s1 - s2 == 8) { w = 160; c = s2 } else w = 8080
+			}
+		} else if (vw == 2) { w = 160; c = s1 } else if (vw == 3) w = 8080
+		h = (w == 40) ? 2 : (w == 80 || w == 8080) ? 6 : (w == 160) ? 14 : 0
+		gsub(/;/, ",", ssid)
+		printf "%s;%s;%s;%s;%d;%d;%d;%d;%d;%d;%s\n", t, e, bss, ssid, freq, ch, w, c, c - h, c + h, sig
+		bss = ""
+	}
+	/^BSS / { flush(); bss = substr($2, 1, 17); freq = 0; sig = ""; ssid = ""; sec = ""; vw = -1; s1 = 0; s2 = 0; next }
+	/^[ \t]*freq:/ { freq = int($2) }
+	/^[ \t]*signal:/ { sig = $2 }
+	/^[ \t]*SSID:/ { ssid = substr($0, index($0, ":") + 2) }
+	/secondary channel offset:/ { sec = $NF }
+	/\* channel width:/ { vw = $4 + 0 }
+	/center freq segment 1:/ { s1 = $NF + 0 }
+	/center freq segment 2:/ { s2 = $NF + 0 }
+	END { flush() }' "$STATE/iw.out"
+}
+
+refused_why() {	# <iface>: the reason of the last refused scan
+	dfs_busy "$1" || { tr '\n' ' ' < "$STATE/iw.err" | cut -c1-80; }
+}
+
+ring_add() {	# <file>: append a scan, keep RING_S seconds
+	cat "$1" >> "$RING"
+	awk -F';' -v t=$(( $(ep) - RING_S )) '$2 >= t' "$RING" > "$RING.new" && mv "$RING.new" "$RING"
+}
+
+# ---------- the report --------------------------------------------------------
+# A network "shares the radar" when the 20 MHz channels it occupied in the last
+# scan before the radar include a DFS channel (52-64, 100-144) that our access
+# point occupied then. After the radar it "left" when a scan shows it with no
+# such channel, "not seen" when it is missing from two scans in a row, and
+# "came back" when it occupies one of them again.
+raport() {	# <case directory>
+	local d="$1" t0
+	t0=$(sed -n 's/^radar: .*(epoch \([0-9]*\)).*/\1/p' "$d/zdarzenie.txt" | head -n 1)
+	[ -n "$t0" ] || { echo "no epoch in $d/zdarzenie.txt" >&2; return 1; }
+	cat "$d/przed.csv" "$d/po.csv" | awk -F';' -v t0="$t0" \
+		-v refused="$(wc -l < "$d/odrzucone.txt" 2>/dev/null || echo 0)" \
+		-v why="$(tail -n 1 "$d/odrzucone.txt" 2>/dev/null | cut -d';' -f3)" '
+	function dfs(c) { return (c >= 52 && c <= 64) || (c >= 100 && c <= 144) }
+	function chans(lo, hi,   c, s) { s = ""; for (c = lo; c <= hi; c += 4) s = s " " c; return s }
+	function shares(lo, hi,   c) { for (c = lo; c <= hi; c += 4) if (hot[c]) return 1; return 0 }
+	function mins(e) { return sprintf("%+.0f min", (e - t0) / 60) }
+	{
+		e = $2 + 0
+		if ($3 == "SELF") {
+			if (e < t0) { slo = $9; shi = $10; sw = $7; sch = $6 }
+			else self[++ns] = e ";" $6 ";" $7
+			next
+		}
+		if (e < t0) { last[$3] = $0; if (!($3 in name)) name[$3] = $4 }
+		else {
+			if (!(e in seen_scan)) { seen_scan[e] = 1; scans[++nsc] = e }
+			at[$3, e] = $9 ";" $10 ";" $6 ";" $7 ";" $11
+		}
+	}
+	END {
+		if (slo == "") { print "no SELF line before the radar: unknown channels"; exit 1 }
+		for (c = slo; c <= shi; c += 4) if (dfs(c)) hot[c] = 1
+		hl = ""; for (c in hot) hl = hl " " c
+		printf "Radar: %s\n", strftime("%Y-%m-%d %H:%M:%S", t0)
+		printf "Our access point before: channel %d, %d MHz, channels%s\n", sch, sw, chans(slo, shi)
+		printf "DFS channels it occupied (where the radar was):%s\n", hl
+		for (i = 1; i <= ns; i++) {
+			split(self[i], a, ";")
+			if (i == 1 || a[2] != pc || a[3] != pw)
+				printf "  our AP %s: channel %d, %d MHz\n", mins(a[1]), a[2], a[3]
+			pc = a[2]; pw = a[3]
+		}
+		printf "Scans after the radar: %d\n", nsc
+		if (refused) printf "Scans refused after the radar: %d (%s)\n", refused, why
+		printf "\n"
+		n_sh = n_left = n_other = n_moved_other = 0
+		for (b in last) {
+			split(last[b], L, ";")
+			if (!shares(L[9], L[10])) {
+				n_other++
+				moved = 0
+				for (k = 1; k <= nsc; k++) if ((b, scans[k]) in at) {
+					split(at[b, scans[k]], A, ";")
+					if (A[3] != L[6]) { moved = 1; break }
+				}
+				if (moved) n_moved_other++
+				continue
+			}
+			n_sh++
+			line = sprintf("%-17s %-24s ch %d/%d %s dBm:", b, substr(name[b], 1, 24), L[6], L[7], L[11])
+			state = "stayed"; miss = 0; out = ""; back = ""
+			for (k = 1; k <= nsc; k++) {
+				e = scans[k]
+				if (!((b, e) in at)) { if (++miss == 2 && out == "") out = "not seen " mins(scans[k - 1]); continue }
+				miss = 0
+				split(at[b, e], A, ";")
+				if (shares(A[1], A[2])) { if (out != "" && back == "") back = "came back " mins(e) " (ch " A[3] "/" A[4] ")" }
+				else if (out == "" || out ~ /^not seen/) { out = "left " mins(e) " to ch " A[3] "/" A[4]; back = "" }
+			}
+			if (out != "") { n_left++; state = out (back != "" ? ", " back : "") }
+			printf "  %s %s\n", line, state
+		}
+		printf "\nNetworks on the radar channels before it: %d, of them left: %d\n", n_sh, n_left
+		printf "Networks elsewhere: %d, of them changed channel (control): %d\n", n_other, n_moved_other
+		if (n_sh == 0) v = "no neighbour shared the channels: nothing to compare with"
+		else if (n_left == 0) v = "nobody else left: most likely a false detection by our router (or a weak radar only we heard)"
+		else if (n_left * 2 >= n_sh) v = "most neighbours on those channels left too: a real radar"
+		else v = "some neighbours left: a radar is likely, check the times"
+		printf "Verdict: %s\n", v
+	}' > "$d/raport.txt"
+}
+
+# ---------- radar cases -------------------------------------------------------
+case_open() {	# <the log line that triggered it>
+	local e t d
+	e=$(ep); t=$(date '+%Y%m%d-%H%M%S')
+	if [ -s "$STATE/case" ]; then	# another trigger within the hour: note it, extend
+		read -r d < "$STATE/case"
+		echo "$(now) another trigger: $1" >> "$d/zdarzenie.txt"
+		echo $(( e + AFTER * 60 )) > "$STATE/until"
+		return
+	fi
+	d="$(out_root)/radar-$t"
+	mkdir -p "$d" || return
+	echo "$d" > "$STATE/case"
+	echo $(( e + AFTER * 60 )) > "$STATE/until"
+	{
+		echo "radar: $(now) (epoch $e)"
+		echo "trigger: $1"
+		echo "our access point before: $(awk -F';' '$3 == "SELF" {l = $0} END {print l}' "$RING" 2>/dev/null)"
+		echo "our access point now:    $(self_line "$(ap_5g)")"
+		echo "--- log:"
+		logread 2>/dev/null | grep -E 'DFS|CHANNEL-SWITCH|CSA|radar' | tail -n 30
+	} > "$d/zdarzenie.txt"
+	awk -F';' -v t=$(( e - BEFORE * 60 )) '$2 >= t' "$RING" > "$d/przed.csv" 2>/dev/null
+	: > "$d/po.csv"
+	log "radar: case $d"
+}
+
+kill_tree() {	# <pid>: the process and all its descendants
+	local c
+	for c in $(awk '{ l = $0; sub(/^[0-9]+ \(.*\) /, "", l); split(l, a, " "); print $1, a[2] }' \
+			/proc/[0-9]*/stat 2>/dev/null | awk -v p="$1" '$2 == p {print $1}'); do
+		kill_tree "$c"
+	done
+	kill -TERM "$1" 2>/dev/null
+}
+
+watch_log() {	# logread on its own with its PID on record, read through a FIFO
+	while :; do
+		rm -f "$STATE/log.fifo"
+		mkfifo "$STATE/log.fifo" || { sleep 2; continue; }
+		logread -f -e 'DFS: radar on|DFS-RADAR-DETECTED' > "$STATE/log.fifo" 2>/dev/null &
+		echo $! > "$STATE/logread.pid"
+		while read -r line; do
+			case_open "$line"
+		done < "$STATE/log.fifo"
+		sleep 2
+	done
+}
+
+WATCH=
+cleanup() {
+	trap - TERM INT
+	[ -n "$WATCH" ] && kill_tree "$WATCH"
+	kill "$(cat "$STATE/logread.pid" 2>/dev/null)" 2>/dev/null
+	rm -f "$STATE/logread.pid" "$STATE/log.fifo"
+	exit 0
+}
+
+run() {
+	local ap tmp d until iv i why refused=0
+	trap cleanup TERM INT
+	watch_log & WATCH=$!
+	while :; do
+		ap=$(ap_5g)
+		if [ -z "$ap" ]; then sleep 30; continue; fi	# the radio is not up yet
+		tmp="$STATE/scan.tmp"
+		self_line "$ap" > "$tmp"
+		why=$(dfs_busy "$ap") || why=
+		if [ -z "$why" ] && scan_lines "$ap" >> "$tmp"; then
+			[ "$refused" -gt 0 ] && log "scans work again after $refused refused"
+			refused=0
+			ring_add "$tmp"
+			[ -s "$STATE/case" ] && { read -r d < "$STATE/case"; cat "$tmp" >> "$d/po.csv"; }
+			iv=$INTERVAL
+			[ -s "$STATE/case" ] && iv=$INTERVAL_RADAR
+		else
+			[ -n "$why" ] || why=$(refused_why "$ap")
+			refused=$((refused + 1))
+			[ "$refused" = 1 ] && log "scan refused: $why; trying again every $RETRY s"
+			[ -s "$STATE/case" ] && { read -r d < "$STATE/case"; echo "$(now);$(ep);$why" >> "$d/odrzucone.txt"; }
+			iv=$RETRY
+		fi
+		if [ -s "$STATE/case" ]; then
+			read -r d < "$STATE/case"
+			read -r until < "$STATE/until"
+			if [ "$(ep)" -ge "$until" ]; then
+				raport "$d"
+				rm -f "$STATE/case" "$STATE/until"
+				log "radar report: $d/raport.txt"
+			fi
+		fi
+		rm -f "$tmp"
+		# wait in steps: a radar during a long wait starts the minute scans at once
+		i=0
+		while [ "$i" -lt "$iv" ]; do
+			sleep 5; i=$((i + 5))
+			[ "$iv" = "$INTERVAL" ] && [ -s "$STATE/case" ] && break
+		done
+	done
+}
+
+teraz() {
+	local ap tmp
+	ap=$(ap_5g)
+	[ -n "$ap" ] || { echo "no access point on 5 GHz"; exit 1; }
+	tmp="$STATE/teraz.tmp"
+	self_line "$ap" > "$tmp"
+	why=$(dfs_busy "$ap") || why=
+	if [ -n "$why" ]; then
+		echo "No scan now: $why. Try again in a minute."
+		rm -f "$tmp"
+		exit 1
+	fi
+	if ! scan_lines "$ap" >> "$tmp"; then
+		echo "The firmware refused the scan: $(refused_why "$ap"). Try again in a minute."
+		rm -f "$tmp"
+		exit 1
+	fi
+	awk -F';' '
+		$3 == "SELF" { printf "Our access point: channel %d, %d MHz (channels %d-%d)\n\n", $6, $7, $9, $10; next }
+		{
+			n++; for (c = $9; c <= $10; c += 4) { cnt[c]++; if (!(c in best) || $11 > best[c]) best[c] = $11; if ($6 == c) prim[c]++ }
+			w[$7]++
+		}
+		END {
+			printf "%-8s %-10s %-9s %s\n", "channel", "networks", "primary", "strongest dBm"
+			for (c = 36; c <= 177; c += 4) if (c in cnt)
+				printf "%-8d %-10d %-9d %s%s\n", c, cnt[c], prim[c] + 0, best[c], ((c >= 52 && c <= 64) || (c >= 100 && c <= 144)) ? "   DFS" : ""
+			printf "\n%d networks; widths:", n
+			for (x in w) printf " %s MHz: %d", (x == 8080 ? "80+80" : x), w[x]
+			printf "\n"
+		}' "$tmp"
+	rm -f "$tmp"
+}
+
+case "${1:-run}" in
+run) run ;;
+teraz) teraz ;;
+raport) [ -d "$2" ] || { echo "usage: $0 raport <case directory>"; exit 1; }; raport "$2" && cat "$2/raport.txt" ;;
+test-radar) case_open "test-radar (manual) $(now)"; cat "$(cat "$STATE/case")/zdarzenie.txt" ;;
+*) sed -n '3,25p' "$0"; exit 1 ;;
+esac

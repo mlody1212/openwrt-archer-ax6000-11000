@@ -1,0 +1,49 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] luci-mod-network: wireless: protection on a 0-10 scale in the encryption list
+
+Five and more encryption modes are "strong security" and the list put WPA2-PSK above
+WPA3-SAE (its numbers only order the list). Each mode now also shows its protection on a
+0-10 scale, and the list goes from the strongest: per-user keys (EAP) and mandatory PMF
+raise it; an offline dictionary attack on a captured handshake (WPA2-PSK, also through the
+WPA2 clients of a mixed mode), TKIP and WEP lower it; OWE encrypts but lets anyone in.
+The words strong/medium/weak stay as they were, so the translations still apply.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/modules/luci-mod-network/htdocs/luci-static/resources/view/network/wireless.js
++++ b/modules/luci-mod-network/htdocs/luci-static/resources/view/network/wireless.js
+@@ -1505,12 +1505,32 @@
+ 
+-				crypto_modes.sort(function(a, b) { return b[2] - a[2]; });
++				/* Protection on a 0-10 scale, so that the many "strong security"
++				 * modes can be told apart, and the list goes from the strongest:
++				 * per-user keys (EAP) and mandatory PMF raise it; an offline
++				 * dictionary attack on a captured handshake (WPA2-PSK, also through
++				 * the WPA2 clients of a mixed mode), TKIP and WEP lower it; OWE
++				 * encrypts but lets anyone in. */
++				const protection = {
++					'wpa3-192': 10, 'wpa3': 9, 'sae': 9, 'wpa3-mixed': 8, 'wpa2': 8,
++					'sae-mixed': 7, 'sae-compat': 7, 'psk2': 6, 'wpa': 4,
++					'psk-mixed': 4, 'psk+psk2': 4, 'psk': 3, 'owe': 3,
++					'wep-open': 1, 'wep-shared': 1, 'none': 0
++				};
++				const score = function(mode) {
++					return protection.hasOwnProperty(mode) ? protection[mode] : -1;
++				};
++
++				crypto_modes.sort(function(a, b) {
++					return (score(b[0]) - score(a[0])) || (b[2] - a[2]);
++				});
+ 
+ 				crypto_modes.forEach(crypto_mode => {
+ 					const security_level = (crypto_mode[2] >= 30) ? _('strong security')
+ 						: (crypto_mode[2] >= 20) ? _('medium security')
+ 							: (crypto_mode[2] >= 10) ? _('weak security') : _('open network');
+ 
+-					encr.value(crypto_mode[0], '%s (%s)'.format(crypto_mode[1], security_level));
++					encr.value(crypto_mode[0], (score(crypto_mode[0]) >= 0)
++						? '%s (%s, %d/10)'.format(crypto_mode[1], security_level, score(crypto_mode[0]))
++						: '%s (%s)'.format(crypto_mode[1], security_level));
+ 				});
+ 
+ 				// QR Code

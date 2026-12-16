@@ -1,0 +1,95 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Wed, 01 Jan 2025 00:00:00 +0000
+Subject: [PATCH] arm64: dts: bcmbca: bcm4908: add i2c0/pcie_reset labels and PCIe controllers
+
+Add i2c0 label to the I2C node so board DTS files can reference &i2c0.
+Add pcie_reset label to the reset controller inside misc@2600 so that
+PCIe nodes can reference it via resets = <&pcie_reset N>.
+
+Add three PCIe controller nodes at root level (outside the soc bus).
+The PCIe MEM windows are at 0xC0000000, 0xD0000000, 0xE0000000 which
+are outside the soc bus ranges (0x00..0x281000), so the nodes must live
+at the root level.
+
+The register window is 0xa000 long, as in Broadcom's 4908.dtsi: the core's
+CPU_INTR1 interrupt controller at 0x9400, which gates the MSI block's
+output, lies past the 0x9310 that pcie-brcmstb itself needs.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+
+--- a/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908.dtsi
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908.dtsi
+@@ -710,7 +710,7 @@ nandcs: nand@0 {
+ 			};
+ 		};
+ 
+-		i2c@2100 {
++		i2c0: i2c@2100 {
+ 			compatible = "brcm,brcmper-i2c";
+ 			reg = <0x2100 0x58>;
+ 			clock-frequency = <97500>;
+@@ -727,7 +727,7 @@ misc@2600 {
+ 			#size-cells = <1>;
+ 			ranges = <0x00 0x2600 0xe4>;
+ 
+-			reset-controller@2644 {
++			pcie_reset: reset-controller@2644 {
+ 				compatible = "brcm,bcm4908-misc-pcie-reset";
+ 				reg = <0x44 0x04>;
+ 				#reset-cells = <1>;
+@@ -754,4 +754,54 @@ reboot {
+ 		offset = <0x34>;
+ 		mask = <1>;
+ 	};
++
++	/* PCIe controllers — outside soc bus (PCIe MEM windows at 0xC/D/E0000000) */
++	pcie0: pcie@80040000 {
++		compatible = "brcm,bcm4908-pcie";
++		reg = <0x0 0x80040000 0x0 0xa000>;
++		device_type = "pci";
++		linux,pci-domain = <0>;
++		bus-range = <0x00 0xff>;
++		#address-cells = <3>;
++		#size-cells = <2>;
++		ranges = <0x02000000 0x0 0x00000000  0x0 0xc0000000  0x0 0x10000000>;
++		interrupts = <GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "pcie";
++		resets = <&pcie_reset 0>;
++		reset-names = "pcie";
++		status = "disabled";
++	};
++
++	pcie1: pcie@80050000 {
++		compatible = "brcm,bcm4908-pcie";
++		reg = <0x0 0x80050000 0x0 0xa000>;
++		device_type = "pci";
++		linux,pci-domain = <1>;
++		bus-range = <0x00 0xff>;
++		#address-cells = <3>;
++		#size-cells = <2>;
++		ranges = <0x02000000 0x0 0x00000000  0x0 0xd0000000  0x0 0x10000000>;
++		interrupts = <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "pcie";
++		resets = <&pcie_reset 1>;
++		reset-names = "pcie";
++		status = "disabled";
++	};
++
++	pcie2: pcie@80060000 {
++		compatible = "brcm,bcm4908-pcie";
++		reg = <0x0 0x80060000 0x0 0xa000>;
++		device_type = "pci";
++		linux,pci-domain = <2>;
++		bus-range = <0x00 0xff>;
++		#address-cells = <3>;
++		#size-cells = <2>;
++		ranges = <0x02000000 0x0 0x00000000  0x0 0xe0000000  0x0 0x10000000>;
++		interrupts = <GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "pcie";
++		resets = <&pcie_reset 2>;
++		reset-names = "pcie";
++		status = "disabled";
++	};
++
+ };

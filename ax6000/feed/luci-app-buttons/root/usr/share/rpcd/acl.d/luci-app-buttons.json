@@ -1,0 +1,11 @@
+{
+	"luci-app-buttons": {
+		"description": "Grant access to the physical button action configuration",
+		"read": {
+			"uci": [ "buttons" ]
+		},
+		"write": {
+			"uci": [ "buttons" ]
+		}
+	}
+}

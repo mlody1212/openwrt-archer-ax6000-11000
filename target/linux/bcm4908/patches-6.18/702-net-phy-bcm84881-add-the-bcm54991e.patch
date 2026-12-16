@@ -1,0 +1,935 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] net: phy: bcm84881: add the BCM54991E
+
+The BCM54991E ("Blackfin") of the TP-Link Archer AX6000 v1 and AX11000 v1
+is a 2.5G copper PHY of the BCM8489x family (PHY ID 0x35905090), so it
+goes in the BCM84881 driver: autonegotiation and the link status are that
+driver's. What the board needs on top:
+
+- it has no flash: the host uploads its firmware, as load_blackfin() of
+  Broadcom's phy_drv_ext3.c (GPL v2) does;
+- it answers MDIO only once its enable line (GPIO 0) is high and the SoC
+  SerDes feeds it its 50 MHz reference clock; the SerDes then follows the
+  copper speed (HSGMII at 2.5G, SGMII at 1G, and SGMII forced to 100M at
+  100M, as Broadcom's driver sets it for this family);
+- the line side, the pair swap 0x1b, the XFI settings and a second PMD
+  reset, as the stock firmware does them.
+
+Being dark until then, it cannot be found as a Clause 45 device: the
+device tree names it by its ID, which creates it as Clause 22, and probe
+switches it to Clause 45.
+
+On top: the die temperature and the cable SNR (wan_temp, wan_snr), link
+quality counters (ethtool --phy-statistics), a cable test
+(wan_cable_test) and the copper side off while the port is down.
+
+This replaces the bcm5499x driver of 702 and 743, 744 and 769-773.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/phy/bcm84881.c
++++ b/drivers/net/phy/bcm84881.c
+@@ -12,7 +12,12 @@
+ // of what this PHY is able to support. For example, I only assume it
+ // supports a single lane Serdes connection, but it may be that the PHY
+ // is able to support more than that.
++#include <linux/bitfield.h>
+ #include <linux/delay.h>
++#include <linux/ethtool.h>
++#include <linux/firmware.h>
++#include <linux/gpio/consumer.h>
++#include <linux/io.h>
+ #include <linux/module.h>
+ #include <linux/phy.h>
+ 
+@@ -244,6 +249,857 @@
+ 	return LINK_INBAND_DISABLE;
+ }
+ 
++/*
++ * BCM54991E (BCM5499x "Blackfin"), a 2.5G copper PHY of the same family. On the
++ * TP-Link Archer AX6000 v1 it has no flash: the host uploads its firmware, and
++ * it answers MDIO only once its enable line is high and the SoC SerDes feeds it
++ * its 50 MHz reference clock. The upload, the command interface and the SerDes
++ * sequences follow Broadcom's phy_drv_ext3.c and phy_drv_sf2_serdes.c (GPL v2;
++ * SDKs 5.02 and 5.04):
++ * Copyright (c) 2015 Broadcom Corporation
++ *
++ * Autonegotiation and the link status are the BCM84881 ones; the start, the
++ * firmware and the SerDes are the board's. On top: the die temperature and the
++ * cable SNR (wan_temp, wan_snr), link quality counters (ethtool -S) and a cable
++ * test (wan_cable_test), all through the PHY's command mailbox.
++ */
++#define B5_FW_NAME			"bcm5499x-b0.bin"
++
++#define B5_CTRL1_RUNNING		0x2040	/* 1.0000 once the CPU runs */
++
++/* firmware upload, MMD 1 */
++#define B5_ADDR_HIGH			0xa81a
++#define B5_ADDR_LOW			0xa819
++#define B5_DATA_HIGH			0xa81c
++#define B5_DATA_LOW			0xa81b
++#define B5_UPLOAD_CMD			0xa817
++#define B5_REG_A010			0xa010
++
++/* vendor registers, MMD 0x1e */
++#define B5_MGB_AN_CTRL			0x0000	/* bit 0 enable, bit 1 2.5G */
++#define B5_LINK_STATUS			0x400d	/* bit 5 link, bits 4:2 speed */
++#define B5_FW_CRC_MASK			0xc000
++#define B5_FW_CRC_GOOD			0x4000
++#define B5_CMD_CODE			0x4005
++#define B5_CMD_STATUS			0x4037
++#define B5_CMD_DATA0			0x4038
++#define B5_CMD_DATA1			0x4039
++#define B5_CMD_DATA2			0x403a
++#define B5_STRAP_PIN			0x401a	/* bit 15 super-isolate */
++#define B5_ISOLATE			0x401c	/* bit 8 super-isolate */
++#define B5_ECD_CTRL			0x4006
++#define  B5_ECD_RUN			BIT(15)
++#define  B5_ECD_IN_PROGRESS		BIT(11)
++#define B5_CPU_HALT			0x4188
++#define B5_CPU_CTRL			0x418c
++#define  B5_CMD_RECEIVED		0x0001
++#define  B5_CMD_IN_PROGRESS		0x0002
++#define  B5_CMD_PASS			0x0004
++#define  B5_CMD_ERROR			0x0008
++#define  B5_CMD_BUSY			0xbbbb
++#define B5_CMD_SET_PAIR_SWAP		0x8001
++#define B5_CMD_GET_SNR			0x8030
++#define B5_CMD_GET_CURRENT_TEMP		0x8031
++#define B5_CMD_SET_XFI_2P5G_5G_MODE	0x8017
++#define B5_CMD_SET_XFI_POLARITY		0x802e
++
++/* cable test results and counters, MMD 1, 3 and 7 */
++#define B5_ECD_RESULT			0xa896	/* 4 bits per pair, A in 3:0 */
++#define  B5_ECD_PAIR_OK			1
++#define  B5_ECD_PAIR_INTER_SHORT	4
++#define  B5_ECD_ALL_OK			0x1111
++#define  B5_ECD_ALL_OPEN		0x2222
++#define B5_ECD_LEN_A			0xa897	/* to 0xa89a: pairs A-D, cm */
++#define B5_ECD_LEN_OFFSET_CM		200
++#define B5_RETRAIN_CNT			0xa89f
++#define B5_LINK_DOWN_CNT		0xa8a0
++#define B5_FAST_RETRAIN_CNT		0xa8a9
++#define B5_PCS_STATUS2			0x0021
++#define  B5_PCS_STATUS2_HBER_L		BIT(14)
++#define  B5_PCS_STATUS2_ERR_BLK		GENMASK(7, 0)
++#define B5_AN_MISC			0x902f	/* 9: auto-MDIX when forced, 4: Wirespeed */
++#define B5_AN_LPA			0xffe5	/* copy of the C22 LPA */
++#define B5_AN_RX_ERR_CNT		0xfff2
++#define B5_AN_FALSE_CARRIER_CNT		0xfff3
++#define B5_AN_RX_NOT_OK_CNT		0xfff4	/* 15:8 local, 7:0 remote */
++
++/* SoC side: the single SerDes of the BCM4908 switch, MMIO and MDIO */
++#define B5_SERDES_CTRL			0x800c03c4
++#define  B5_SERDES_IDDQ			BIT(0)
++#define  B5_SERDES_PWRDWN		BIT(1)
++#define  B5_SERDES_RESETPLL		BIT(3)
++#define  B5_SERDES_RESETMDIO		BIT(4)
++#define  B5_SERDES_RESET		BIT(5)
++#define B5_SERDES_MDIO			6
++#define B5_SERDES_BANK			0x1f
++#define B5_SERDES_DEF_BANK		0x8000
++
++enum {
++	B5_PCS_ERR_BLK,
++	B5_PCS_HIGH_BER,
++	B5_RX_ERR,
++	B5_FALSE_CARRIER,
++	B5_LOCAL_RX_NOT_OK,
++	B5_REMOTE_RX_NOT_OK,
++	B5_N_SUMS,
++};
++
++struct bcm54991e_priv {
++	/* one firmware command, with its result, at a time: config_init runs
++	 * without the PHY lock and the attributes come any time
++	 */
++	struct mutex cmd_lock;
++	int serdes_speed;
++	int last_link, last_speed;
++	u64 sums[B5_N_SUMS];
++	int sums_speed;		/* the speed the counters are read at, 0 = none */
++	bool ecd_done, ecd_link_up;
++	u16 ecd_codes;
++	int ecd_len_cm[4];
++};
++
++/* the CPU runs; the copper side may be powered off (LPOWER) */
++static bool bcm54991e_cpu_running(struct phy_device *phydev)
++{
++	int val = phy_read_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_CTRL1);
++
++	return val >= 0 && (val & ~MDIO_CTRL1_LPOWER) == B5_CTRL1_RUNNING;
++}
++
++/* the firmware is loaded and checked (its CRC is good) */
++static bool bcm54991e_fw_running(struct phy_device *phydev)
++{
++	int v = phy_read_mmd(phydev, MDIO_MMD_VEND1, B5_LINK_STATUS);
++
++	return v >= 0 && (v & B5_FW_CRC_MASK) == B5_FW_CRC_GOOD;
++}
++
++static void b5_serdes_write(struct mii_bus *bus, u16 reg, u16 val)
++{
++	if (reg <= B5_SERDES_BANK) {
++		mdiobus_write(bus, B5_SERDES_MDIO, reg, val);
++		return;
++	}
++	mdiobus_write(bus, B5_SERDES_MDIO, B5_SERDES_BANK, reg & 0xfff0);
++	mdiobus_write(bus, B5_SERDES_MDIO, (reg & 0xf) + 0x10, val);
++	mdiobus_write(bus, B5_SERDES_MDIO, B5_SERDES_BANK, B5_SERDES_DEF_BANK);
++}
++
++/* each entry: register, value */
++static void b5_serdes_seq(struct mii_bus *bus, const u16 *seq, int n)
++{
++	int i;
++
++	for (i = 0; i < n; i += 2)
++		b5_serdes_write(bus, seq[i], seq[i + 1]);
++}
++
++static const u16 b5_serdes_ref50m_vco6p25[] = {
++	0x8000, 0x0c2f, 0x8308, 0xc010, 0x8050, 0x5740, 0x8051, 0x01d0,
++	0x8052, 0x19f0, 0x8053, 0xaab0, 0x8054, 0x8821, 0x8055, 0x0044,
++	0x8056, 0x8000, 0x8057, 0x0872, 0x8058, 0x0000, 0x8106, 0x0020,
++	0x8054, 0x8021, 0x8054, 0x8821,
++};
++
++static const u16 b5_serdes_2p5g_fiber[] = {
++	0x0010, 0x0c2f, 0x8066, 0x0009, 0x8065, 0x1620, 0x8300, 0x0149,
++	0x8308, 0xc010, 0x834a, 0x0001, 0x0000, 0x0140, 0x0010, 0x2c2f,
++};
++
++static const u16 b5_serdes_1g_sgmii[] = {
++	0x0010, 0x0c2f, 0x8300, 0x0100, 0x8308, 0xc000, 0x8066, 0x8009,
++	0x8065, 0x3220, 0x8301, 0x0007, 0x8473, 0x1251, 0x834a, 0x0003,
++	0x0000, 0x1140, 0x0010, 0x2c2f,
++};
++
++/* serdesSet100MForcedSGMII: 100M forced, autonegotiation off */
++static const u16 b5_serdes_100m_sgmii[] = {
++	0x0010, 0x0c2f, 0x8300, 0x0100, 0x8066, 0x8009, 0x8065, 0x3220,
++	0x8301, 0x0007, 0x8473, 0x1251, 0x834a, 0x0003, 0x0000, 0x2100,
++	0x0010, 0x2c2f,
++};
++
++static const u16 b5_serdes_2p5g_sgmii[] = {
++	0x0010, 0x0c2f, 0x8066, 0x0009, 0x8065, 0x1620, 0x8300, 0x0100,
++	0x8308, 0xc010, 0x8301, 0x0007, 0x8473, 0x1251, 0x834a, 0x0001,
++	0x0000, 0x1140, 0x0010, 0x2c2f,
++};
++
++/* the PHY's enable line, then the SerDes that clocks it */
++static void bcm54991e_power_up(struct phy_device *phydev)
++{
++	struct mii_bus *bus = phydev->mdio.bus;
++	struct gpio_desc *rst, *en;
++	void __iomem *ctrl;
++	int i;
++	u32 v;
++
++	rst = devm_gpiod_get_optional(&phydev->mdio.dev, "phyrst", GPIOD_OUT_HIGH);
++	if (IS_ERR(rst))
++		rst = NULL;
++	en = devm_gpiod_get_optional(&phydev->mdio.dev, "enable", GPIOD_OUT_HIGH);
++	if (!IS_ERR_OR_NULL(en)) {
++		gpiod_set_value_cansleep(en, 1);
++		usleep_range(5000, 6000);
++	}
++
++	ctrl = ioremap(B5_SERDES_CTRL, 8);
++	if (!ctrl)
++		return;
++	v = readl(ctrl);
++	v |= B5_SERDES_RESETPLL | B5_SERDES_RESETMDIO | B5_SERDES_RESET;
++	v &= ~(B5_SERDES_IDDQ | B5_SERDES_PWRDWN);
++	writel(v, ctrl);
++	usleep_range(1000, 1500);
++	v &= ~(B5_SERDES_RESETPLL | B5_SERDES_RESETMDIO | B5_SERDES_RESET);
++	writel(v, ctrl);
++	usleep_range(1000, 1500);
++
++	mdiobus_write(bus, B5_SERDES_MDIO, 0x00, 0x8000);
++	usleep_range(10000, 11000);
++	b5_serdes_seq(bus, b5_serdes_ref50m_vco6p25,
++		      ARRAY_SIZE(b5_serdes_ref50m_vco6p25));
++	usleep_range(1000, 1500);
++	b5_serdes_seq(bus, b5_serdes_2p5g_fiber, ARRAY_SIZE(b5_serdes_2p5g_fiber));
++
++	/* the PLL locks before the PHY leaves its reset */
++	for (i = 0; i < 100 && !(readl(ctrl + 4) & BIT(5)); i++)
++		usleep_range(2000, 2500);
++	iounmap(ctrl);
++
++	if (rst) {
++		gpiod_set_value_cansleep(rst, 0);
++		msleep(100);
++	}
++}
++
++/* the SoC SerDes follows the copper speed: HSGMII at 2.5G, SGMII at 1G, and
++ * at 100M SGMII forced to that speed, as Broadcom's driver sets it for a PHY
++ * of this family (ethsw_config_serdes_100M_forced_sgmii())
++ */
++static void bcm54991e_serdes_speed(struct phy_device *phydev, int speed)
++{
++	struct mii_bus *bus = phydev->mdio.bus;
++
++	mdiobus_write(bus, B5_SERDES_MDIO, 0x00, 0x8000);
++	usleep_range(10000, 11000);
++	b5_serdes_seq(bus, b5_serdes_ref50m_vco6p25,
++		      ARRAY_SIZE(b5_serdes_ref50m_vco6p25));
++	usleep_range(1000, 1500);
++	if (speed == SPEED_2500)
++		b5_serdes_seq(bus, b5_serdes_2p5g_sgmii,
++			      ARRAY_SIZE(b5_serdes_2p5g_sgmii));
++	else if (speed == SPEED_1000)
++		b5_serdes_seq(bus, b5_serdes_1g_sgmii,
++			      ARRAY_SIZE(b5_serdes_1g_sgmii));
++	else
++		b5_serdes_seq(bus, b5_serdes_100m_sgmii,
++			      ARRAY_SIZE(b5_serdes_100m_sgmii));
++	msleep(20);
++}
++
++static int __bcm54991e_cmd(struct phy_device *phydev, u16 cmd, int d0, int d1,
++			   int d2)
++{
++	int i, val;
++
++	/* a command the firmware has taken or works on holds the mailbox */
++	for (i = 0; i < 1000; i++) {
++		val = phy_read_mmd(phydev, MDIO_MMD_VEND1, B5_CMD_STATUS);
++		if (val < 0)
++			return val;
++		if (val != B5_CMD_RECEIVED && val != B5_CMD_IN_PROGRESS &&
++		    val != B5_CMD_BUSY)
++			break;
++		usleep_range(2000, 2500);
++	}
++	if (d0 >= 0)
++		phy_write_mmd(phydev, MDIO_MMD_VEND1, B5_CMD_DATA0, d0);
++	if (d1 >= 0)
++		phy_write_mmd(phydev, MDIO_MMD_VEND1, B5_CMD_DATA1, d1);
++	if (d2 >= 0)
++		phy_write_mmd(phydev, MDIO_MMD_VEND1, B5_CMD_DATA2, d2);
++	phy_write_mmd(phydev, MDIO_MMD_VEND1, B5_CMD_CODE, cmd);
++
++	for (i = 0; i < 1000; i++) {
++		val = phy_read_mmd(phydev, MDIO_MMD_VEND1, B5_CMD_STATUS);
++		if (val < 0)
++			return val;
++		if (val == B5_CMD_PASS)
++			return 0;
++		if (val == B5_CMD_ERROR)
++			return -EIO;
++		usleep_range(2000, 2500);
++	}
++	return -ETIMEDOUT;
++}
++
++static int bcm54991e_cmd(struct phy_device *phydev, u16 cmd, int d0, int d1,
++			 int d2)
++{
++	struct bcm54991e_priv *priv = phydev->priv;
++	int ret;
++
++	mutex_lock(&priv->cmd_lock);
++	ret = __bcm54991e_cmd(phydev, cmd, d0, d1, d2);
++	mutex_unlock(&priv->cmd_lock);
++	return ret;
++}
++
++/* a command with one data word in, then @n result words from @reg on */
++static int bcm54991e_cmd_read(struct phy_device *phydev, u16 cmd, int d0,
++			      u16 reg, int *out, int n)
++{
++	struct bcm54991e_priv *priv = phydev->priv;
++	int ret, i;
++
++	mutex_lock(&priv->cmd_lock);
++	ret = __bcm54991e_cmd(phydev, cmd, d0, -1, -1);
++	for (i = 0; !ret && i < n; i++) {
++		out[i] = phy_read_mmd(phydev, MDIO_MMD_VEND1, reg + i);
++		if (out[i] < 0)
++			ret = out[i];
++	}
++	mutex_unlock(&priv->cmd_lock);
++	return ret;
++}
++
++/* load_blackfin() for a single PHY: halt, stream the words, start, check */
++static int bcm54991e_upload(struct phy_device *phydev, const struct firmware *fw)
++{
++	const __be32 *data = (const __be32 *)fw->data;
++	int i, cnt = fw->size / sizeof(u32);
++
++	phy_write_mmd(phydev, MDIO_MMD_VEND1, B5_CPU_CTRL, 0x0000);
++	phy_write_mmd(phydev, MDIO_MMD_VEND1, B5_CPU_HALT, 0x48f0);
++	phy_write_mmd(phydev, MDIO_MMD_PMAPMD, B5_ADDR_HIGH, 0xf000);
++	phy_write_mmd(phydev, MDIO_MMD_PMAPMD, B5_ADDR_LOW, 0x3000);
++	phy_write_mmd(phydev, MDIO_MMD_PMAPMD, B5_DATA_HIGH, 0x0000);
++	phy_write_mmd(phydev, MDIO_MMD_PMAPMD, B5_DATA_LOW, 0x0121);
++	phy_write_mmd(phydev, MDIO_MMD_PMAPMD, B5_UPLOAD_CMD, 0x0009);
++	phy_write_mmd(phydev, MDIO_MMD_VEND1, 0x80a6, 0x0000);
++	phy_write_mmd(phydev, MDIO_MMD_PMAPMD, B5_REG_A010, 0x0000);
++	phy_write_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_CTRL1, MDIO_CTRL1_RESET);
++
++	phy_write_mmd(phydev, MDIO_MMD_PMAPMD, B5_ADDR_HIGH, 0x0000);
++	phy_write_mmd(phydev, MDIO_MMD_PMAPMD, B5_ADDR_LOW, 0x0000);
++	phy_write_mmd(phydev, MDIO_MMD_PMAPMD, B5_UPLOAD_CMD, 0x0038);
++	for (i = 0; i < cnt; i++) {
++		u32 word = be32_to_cpu(data[i]);
++
++		phy_write_mmd(phydev, MDIO_MMD_PMAPMD, B5_DATA_HIGH, word >> 16);
++		phy_write_mmd(phydev, MDIO_MMD_PMAPMD, B5_DATA_LOW, word & 0xffff);
++	}
++	phy_write_mmd(phydev, MDIO_MMD_PMAPMD, B5_UPLOAD_CMD, 0x0000);
++
++	phy_write_mmd(phydev, MDIO_MMD_PMAPMD, B5_ADDR_HIGH, 0xf000);
++	phy_write_mmd(phydev, MDIO_MMD_PMAPMD, B5_ADDR_LOW, 0x3000);
++	phy_write_mmd(phydev, MDIO_MMD_PMAPMD, B5_DATA_HIGH, 0x0000);
++	phy_write_mmd(phydev, MDIO_MMD_PMAPMD, B5_DATA_LOW, 0x0020);
++	phy_write_mmd(phydev, MDIO_MMD_PMAPMD, B5_UPLOAD_CMD, 0x0009);
++
++	for (i = 0; i < 1000; i++) {
++		usleep_range(2000, 2500);
++		if (phy_read_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_CTRL1) ==
++		    B5_CTRL1_RUNNING)
++			break;
++	}
++	if (i == 1000) {
++		phydev_err(phydev, "firmware: the CPU did not start\n");
++		return -EIO;
++	}
++	for (i = 0; i < 1000; i++) {
++		if ((phy_read_mmd(phydev, MDIO_MMD_VEND1, B5_LINK_STATUS) &
++		     B5_FW_CRC_MASK) == B5_FW_CRC_GOOD)
++			break;
++		usleep_range(2000, 2500);
++	}
++	phydev_info(phydev, "firmware loaded (%zu bytes), CPU running\n", fw->size);
++	return 0;
++}
++
++static int bcm54991e_wait_running(struct phy_device *phydev)
++{
++	int i, val = 0;
++
++	for (i = 0; i < 1000; i++) {
++		val = phy_read_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_CTRL1);
++		if (val >= 0 && !(val & MDIO_CTRL1_RESET))
++			return 0;
++		usleep_range(2000, 2500);
++	}
++	return -ETIMEDOUT;
++}
++
++/* the firmware, then the stock _phy_init() order of the line side */
++static int bcm54991e_start(struct phy_device *phydev)
++{
++	const struct firmware *fw;
++	int ret, val;
++
++	if (!bcm54991e_cpu_running(phydev)) {
++		ret = request_firmware_direct(&fw, B5_FW_NAME, &phydev->mdio.dev);
++		if (ret)
++			return ret;	/* no root fs yet: read_status tries again */
++		ret = bcm54991e_upload(phydev, fw);
++		release_firmware(fw);
++		if (ret)
++			return ret;
++	}
++
++	phy_write_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_CTRL1, MDIO_CTRL1_RESET);
++	if (bcm54991e_wait_running(phydev))
++		phydev_warn(phydev, "the PMD reset did not finish\n");
++
++	/* line side */
++	phy_write_mmd(phydev, MDIO_MMD_VEND1, 0x4110, 0x0001);
++	phy_write_mmd(phydev, MDIO_MMD_VEND1, 0x4111, 0x0001);
++	phy_write_mmd(phydev, MDIO_MMD_VEND1, 0x4113, 0x1002);
++	phy_write_mmd(phydev, MDIO_MMD_VEND1, 0x4011, 0x0004);
++
++	bcm54991e_cmd(phydev, B5_CMD_SET_XFI_2P5G_5G_MODE, 1, 1, -1);
++	bcm54991e_cmd(phydev, B5_CMD_SET_PAIR_SWAP, -1, 0x1b, -1);
++	bcm54991e_cmd(phydev, B5_CMD_SET_XFI_POLARITY, 0, 0, 0);
++
++	/* stock runs a second PMD reset, then sets the pair swap again */
++	phy_write_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_CTRL1, MDIO_CTRL1_RESET);
++	if (bcm54991e_wait_running(phydev))
++		phydev_warn(phydev, "the second PMD reset did not finish\n");
++	bcm54991e_cmd(phydev, B5_CMD_SET_PAIR_SWAP, -1, 0x1b, -1);
++	/* after the reset, which clears them: auto-MDIX also at a forced speed
++	 * and Ethernet@Wirespeed, as Broadcom's driver sets them
++	 */
++	phy_set_bits_mmd(phydev, MDIO_MMD_AN, B5_AN_MISC, BIT(9) | BIT(4));
++
++	phy_clear_bits_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_CTRL1, MDIO_CTRL1_LPOWER);
++	phy_clear_bits_mmd(phydev, MDIO_MMD_VEND1, B5_ISOLATE, BIT(8));
++	phy_clear_bits_mmd(phydev, MDIO_MMD_VEND1, B5_STRAP_PIN, BIT(15));
++
++	/* 2.5G is advertised here too, not only in 7.0020 */
++	phy_set_bits_mmd(phydev, MDIO_MMD_VEND1, B5_MGB_AN_CTRL, BIT(0) | BIT(1));
++
++	val = phy_read_mmd(phydev, MDIO_MMD_AN, MDIO_AN_C22 + MII_BMCR);
++	if (val >= 0)
++		phy_write_mmd(phydev, MDIO_MMD_AN, MDIO_AN_C22 + MII_BMCR,
++			      val | BMCR_ANENABLE | BMCR_ANRESTART);
++	return 0;
++}
++
++/* the PMA abilities read nothing before the firmware runs */
++static int bcm54991e_get_features(struct phy_device *phydev)
++{
++	linkmode_set_bit(ETHTOOL_LINK_MODE_TP_BIT, phydev->supported);
++	linkmode_set_bit(ETHTOOL_LINK_MODE_Autoneg_BIT, phydev->supported);
++	linkmode_set_bit(ETHTOOL_LINK_MODE_100baseT_Full_BIT, phydev->supported);
++	linkmode_set_bit(ETHTOOL_LINK_MODE_1000baseT_Full_BIT, phydev->supported);
++	linkmode_set_bit(ETHTOOL_LINK_MODE_2500baseT_Full_BIT, phydev->supported);
++	linkmode_set_bit(ETHTOOL_LINK_MODE_Pause_BIT, phydev->supported);
++	linkmode_set_bit(ETHTOOL_LINK_MODE_Asym_Pause_BIT, phydev->supported);
++	__set_bit(PHY_INTERFACE_MODE_SGMII, phydev->possible_interfaces);
++	__set_bit(PHY_INTERFACE_MODE_2500BASEX, phydev->possible_interfaces);
++	return 0;
++}
++
++static int bcm54991e_config_init(struct phy_device *phydev)
++{
++	int ret = bcm54991e_start(phydev);
++
++	if (ret)
++		phydev_info(phydev, "start postponed (%d)\n", ret);
++	return 0;	/* a failure here would drop the port */
++}
++
++/* without the firmware the BCM84881 wait would put the PHY in error */
++static int bcm54991e_config_aneg(struct phy_device *phydev)
++{
++	if (!bcm54991e_cpu_running(phydev) && bcm54991e_start(phydev))
++		return 0;	/* read_status starts it once the root fs is up */
++	return bcm84881_config_aneg(phydev);
++}
++
++/* counters that clear on read, summed while the link is up at one speed */
++static void bcm54991e_sum_stats(struct phy_device *phydev)
++{
++	struct bcm54991e_priv *priv = phydev->priv;
++	bool first = priv->sums_speed != phydev->speed;
++	u64 *sum = priv->sums;
++	int v;
++
++	priv->sums_speed = phydev->speed;
++	if (phydev->speed >= SPEED_2500) {
++		v = phy_read_mmd(phydev, MDIO_MMD_PCS, B5_PCS_STATUS2);
++		if (v < 0 || first)
++			return;
++		sum[B5_PCS_ERR_BLK] += FIELD_GET(B5_PCS_STATUS2_ERR_BLK, v);
++		if (v & B5_PCS_STATUS2_HBER_L)
++			sum[B5_PCS_HIGH_BER]++;
++		return;
++	}
++	v = phy_read_mmd(phydev, MDIO_MMD_AN, B5_AN_RX_ERR_CNT);
++	if (v >= 0 && !first)
++		sum[B5_RX_ERR] += v;
++	v = phy_read_mmd(phydev, MDIO_MMD_AN, B5_AN_FALSE_CARRIER_CNT);
++	if (v >= 0 && !first)
++		sum[B5_FALSE_CARRIER] += v & 0xff;
++	v = phy_read_mmd(phydev, MDIO_MMD_AN, B5_AN_RX_NOT_OK_CNT);
++	if (v >= 0 && !first) {
++		sum[B5_LOCAL_RX_NOT_OK] += v >> 8;
++		sum[B5_REMOTE_RX_NOT_OK] += v & 0xff;
++	}
++}
++
++static int bcm54991e_read_status(struct phy_device *phydev)
++{
++	struct bcm54991e_priv *priv = phydev->priv;
++	int ret, own, own_speed = 0;
++
++	if (!bcm54991e_cpu_running(phydev)) {
++		if (bcm54991e_start(phydev)) {
++			phydev->link = 0;
++			return 0;
++		}
++		bcm84881_config_aneg(phydev);
++	}
++
++	ret = bcm84881_read_status(phydev);
++	if (ret)
++		return ret;
++
++	own = phy_read_mmd(phydev, MDIO_MMD_VEND1, B5_LINK_STATUS);
++	if (own >= 0 && (own & BIT(5))) {
++		switch ((own >> 2) & 7) {
++		case 0:
++			own_speed = SPEED_10;
++			break;
++		case 1:
++			own_speed = SPEED_2500;
++			break;
++		case 2:
++			own_speed = SPEED_100;
++			break;
++		case 4:
++			own_speed = SPEED_1000;
++			break;
++		}
++	}
++	if (phydev->link != priv->last_link || phydev->speed != priv->last_speed) {
++		phydev_dbg(phydev, "link %d speed %d (1e.4011=0x%04x, 1e.400d=0x%04x)\n",
++			   phydev->link, phydev->speed,
++			   phy_read_mmd(phydev, MDIO_MMD_VEND1, 0x4011), own);
++		priv->last_link = phydev->link;
++		priv->last_speed = phydev->speed;
++	}
++
++	/* the SoC SerDes follows the speed of the PHY's own status; 10M is not
++	 * advertised, and Broadcom's driver has no SerDes mode for it
++	 */
++	if (own_speed >= SPEED_100 && own_speed != priv->serdes_speed) {
++		priv->serdes_speed = own_speed;
++		bcm54991e_serdes_speed(phydev, own_speed);
++	}
++
++	if (!phydev->link) {
++		priv->sums_speed = 0;
++		return 0;
++	}
++
++	/* 10/100 abilities of the partner are in the C22 copy of the LPA */
++	ret = phy_read_mmd(phydev, MDIO_MMD_AN, B5_AN_LPA);
++	if (ret >= 0)
++		mii_lpa_mod_linkmode_lpa_t(phydev->lp_advertising, ret);
++
++	bcm54991e_sum_stats(phydev);
++	return 0;
++}
++
++/* the copper side off while the port is down; the CPU and its firmware stay */
++static int bcm54991e_suspend(struct phy_device *phydev)
++{
++	int val = phy_read_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_CTRL1);
++
++	if (val < 0 || (val & ~MDIO_CTRL1_LPOWER) != B5_CTRL1_RUNNING)
++		return 0;
++	return phy_write_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_CTRL1,
++			     val | MDIO_CTRL1_LPOWER);
++}
++
++static int bcm54991e_resume(struct phy_device *phydev)
++{
++	int val = phy_read_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_CTRL1);
++
++	if (val < 0 || (val & ~MDIO_CTRL1_LPOWER) != B5_CTRL1_RUNNING ||
++	    !(val & MDIO_CTRL1_LPOWER))
++		return 0;
++	return phy_write_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_CTRL1,
++			     val & ~MDIO_CTRL1_LPOWER);
++}
++
++static const char * const bcm54991e_stat_names[] = {
++	"phy_link_down",
++	"phy_retrain",
++	"phy_fast_retrain",
++	"phy_pcs_errored_blocks",
++	"phy_pcs_high_ber",
++	"phy_rx_errors",
++	"phy_false_carrier",
++	"phy_local_rx_not_ok",
++	"phy_remote_rx_not_ok",
++};
++
++/* counted by the firmware since it started */
++static const u16 bcm54991e_since_start[] = {
++	B5_LINK_DOWN_CNT, B5_RETRAIN_CNT, B5_FAST_RETRAIN_CNT,
++};
++
++static int bcm54991e_get_sset_count(struct phy_device *phydev)
++{
++	return ARRAY_SIZE(bcm54991e_stat_names);
++}
++
++static void bcm54991e_get_strings(struct phy_device *phydev, u8 *data)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(bcm54991e_stat_names); i++)
++		ethtool_puts(&data, bcm54991e_stat_names[i]);
++}
++
++static void bcm54991e_get_stats(struct phy_device *phydev,
++				struct ethtool_stats *stats, u64 *data)
++{
++	struct bcm54991e_priv *priv = phydev->priv;
++	bool running = bcm54991e_cpu_running(phydev);
++	int i, v;
++
++	for (i = 0; i < ARRAY_SIZE(bcm54991e_since_start); i++) {
++		v = running ? phy_read_mmd(phydev, MDIO_MMD_PMAPMD,
++					   bcm54991e_since_start[i]) : -ENODEV;
++		*data++ = v < 0 ? 0 : v;
++	}
++	for (i = 0; i < B5_N_SUMS; i++)
++		*data++ = priv->sums[i];
++}
++
++/* Millidegrees C, like hwmon. Just after the firmware starts the value is not a
++ * die temperature yet: plausible values only.
++ */
++static ssize_t wan_temp_show(struct device *dev, struct device_attribute *attr,
++			     char *buf)
++{
++	struct phy_device *phydev = to_phy_device(dev);
++	int ret, t = 0;
++
++	ret = bcm54991e_fw_running(phydev) ?
++	      bcm54991e_cmd_read(phydev, B5_CMD_GET_CURRENT_TEMP, -1,
++				 B5_CMD_DATA0, &t, 1) : -ENODEV;
++	if (ret)
++		return ret;
++	t = (s16)t;
++	if (t < -40 || t > 150)
++		return -EAGAIN;
++	return sysfs_emit(buf, "%d\n", t * 1000);
++}
++static DEVICE_ATTR_RO(wan_temp);
++
++/* SNR of pairs A-D as the firmware gives it (tenths of a dB, it seems) */
++static ssize_t wan_snr_show(struct device *dev, struct device_attribute *attr,
++			    char *buf)
++{
++	struct phy_device *phydev = to_phy_device(dev);
++	int ret, v[4] = { 0 };
++
++	ret = bcm54991e_fw_running(phydev) ?
++	      bcm54991e_cmd_read(phydev, B5_CMD_GET_SNR, 0, B5_CMD_DATA1, v,
++				 ARRAY_SIZE(v)) : -ENODEV;
++	if (ret)
++		return ret;
++	return sysfs_emit(buf, "%d %d %d %d\n", v[0], v[1], v[2], v[3]);
++}
++static DEVICE_ATTR_RO(wan_snr);
++
++static bool bcm54991e_ecd_codes_done(int res)
++{
++	int i;
++
++	for (i = 0; i < 4; i++)
++		if (((res >> (4 * i)) & 0xf) > B5_ECD_PAIR_INTER_SHORT)
++			return false;
++	return true;
++}
++
++static bool bcm54991e_ecd_any_ok(int res)
++{
++	int i;
++
++	for (i = 0; i < 4; i++)
++		if (((res >> (4 * i)) & 0xf) == B5_ECD_PAIR_OK)
++			return true;
++	return false;
++}
++
++/* _phy_enhanced_cable_diag_run() of Broadcom's phy_drv_ext3.c: the link goes
++ * down for the test, three tries, lengths with the 2 m correction
++ */
++static int bcm54991e_ecd_run(struct phy_device *phydev)
++{
++	struct bcm54991e_priv *priv = phydev->priv;
++	int tries, i, v, sum, res = -EIO, codes = -EIO, len[4] = { 0 };
++	bool link_up, lengths = false;
++	unsigned long end;
++
++	v = phy_read_mmd(phydev, MDIO_MMD_VEND1, B5_LINK_STATUS);
++	if (v < 0)
++		return v;
++	link_up = v & BIT(5);
++	if (link_up) {
++		phy_write_mmd(phydev, MDIO_MMD_VEND1, B5_ECD_CTRL, B5_ECD_RUN);
++		end = jiffies + 3 * HZ;
++		do {
++			msleep(20);
++			v = phy_read_mmd(phydev, MDIO_MMD_VEND1, B5_LINK_STATUS);
++		} while (v >= 0 && (v & BIT(5)) && time_before(jiffies, end));
++	}
++
++	for (tries = 0; tries < 3; tries++) {
++		if (tries)
++			msleep(2000);
++		phy_write_mmd(phydev, MDIO_MMD_VEND1, B5_ECD_CTRL, B5_ECD_RUN);
++		end = jiffies + 3 * HZ;
++		do {
++			msleep(20);
++			v = phy_read_mmd(phydev, MDIO_MMD_VEND1, B5_ECD_CTRL);
++		} while (v >= 0 && (v & B5_ECD_IN_PROGRESS) &&
++			 time_before(jiffies, end));
++		if (v < 0 || (v & B5_ECD_IN_PROGRESS)) {
++			res = -ETIMEDOUT;
++			continue;
++		}
++		end = jiffies + 3 * HZ;
++		do {
++			res = phy_read_mmd(phydev, MDIO_MMD_PMAPMD, B5_ECD_RESULT);
++			if (res < 0 || bcm54991e_ecd_codes_done(res))
++				break;
++			msleep(20);
++		} while (time_before(jiffies, end));
++		if (res <= 0 || !bcm54991e_ecd_codes_done(res) ||
++		    (link_up && !bcm54991e_ecd_any_ok(res)))
++			continue;
++		codes = res;
++		for (i = 0, sum = 0; i < 4; i++) {
++			v = phy_read_mmd(phydev, MDIO_MMD_PMAPMD, B5_ECD_LEN_A + i);
++			len[i] = v < 0 ? 0 : v;
++			sum += len[i];
++		}
++		if (!link_up || sum) {
++			lengths = true;
++			break;
++		}
++	}
++
++	if (codes > 0) {
++		priv->ecd_done = true;
++		priv->ecd_link_up = link_up;
++		priv->ecd_codes = codes;
++		for (i = 0; i < 4; i++) {
++			v = len[i];
++			if (!lengths)
++				v = -1;
++			else if (codes == B5_ECD_ALL_OPEN)
++				v = v > B5_ECD_LEN_OFFSET_CM ? v - B5_ECD_LEN_OFFSET_CM : 0;
++			else if (link_up || codes == B5_ECD_ALL_OK)
++				v += B5_ECD_LEN_OFFSET_CM;
++			priv->ecd_len_cm[i] = v;
++		}
++	}
++	res = codes;
++
++	/* the link back */
++	v = phy_read_mmd(phydev, MDIO_MMD_AN, MDIO_AN_C22 + MII_BMCR);
++	if (v >= 0)
++		phy_write_mmd(phydev, MDIO_MMD_AN, MDIO_AN_C22 + MII_BMCR,
++			      v | BMCR_ANENABLE | BMCR_ANRESTART);
++	return res > 0 ? 0 : res;
++}
++
++static ssize_t wan_cable_test_store(struct device *dev,
++				    struct device_attribute *attr,
++				    const char *buf, size_t count)
++{
++	struct phy_device *phydev = to_phy_device(dev);
++	int ret;
++
++	if (!bcm54991e_cpu_running(phydev))
++		return -ENODEV;
++	mutex_lock(&phydev->lock);
++	ret = phydev->suspended ? -ENETDOWN : bcm54991e_ecd_run(phydev);
++	mutex_unlock(&phydev->lock);
++	return ret ? ret : count;
++}
++
++static ssize_t wan_cable_test_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	static const char * const what[] = {
++		"no result", "ok", "open", "short within the pair",
++		"short to another pair",
++	};
++	struct bcm54991e_priv *priv = to_phy_device(dev)->priv;
++	int i, len = 0, c;
++
++	if (!priv->ecd_done)
++		return sysfs_emit(buf, "no test yet (echo 1 > wan_cable_test; the link drops for a few seconds)\n");
++	for (i = 0; i < 4; i++) {
++		c = (priv->ecd_codes >> (4 * i)) & 0xf;
++		if (priv->ecd_len_cm[i] < 0)
++			len += sysfs_emit_at(buf, len, "%c: %s, length unknown\n",
++					     'A' + i,
++					     c < ARRAY_SIZE(what) ? what[c] : "?");
++		else
++			len += sysfs_emit_at(buf, len, "%c: %s, %d.%02d m\n", 'A' + i,
++					     c < ARRAY_SIZE(what) ? what[c] : "?",
++					     priv->ecd_len_cm[i] / 100,
++					     priv->ecd_len_cm[i] % 100);
++	}
++	if (priv->ecd_link_up)
++		len += sysfs_emit_at(buf, len, "(the link was up: the cable worked, only the lengths count)\n");
++	return len;
++}
++static DEVICE_ATTR_RW(wan_cable_test);
++
++static struct attribute *bcm54991e_attrs[] = {
++	&dev_attr_wan_temp.attr,
++	&dev_attr_wan_snr.attr,
++	&dev_attr_wan_cable_test.attr,
++	NULL
++};
++
++static const struct attribute_group bcm54991e_group = {
++	.attrs = bcm54991e_attrs,
++};
++
++static int bcm54991e_probe(struct phy_device *phydev)
++{
++	struct bcm54991e_priv *priv;
++
++	priv = devm_kzalloc(&phydev->mdio.dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++	mutex_init(&priv->cmd_lock);
++	priv->last_link = -1;
++	phydev->priv = priv;
++
++	/* The PHY is dark until it is powered and clocked, so it cannot be
++	 * found as a Clause 45 device: the device tree names it by its ID,
++	 * which creates it as Clause 22. It answers Clause 45 only.
++	 */
++	phydev->is_c45 = true;
++	bcm54991e_power_up(phydev);
++
++	if (devm_device_add_group(&phydev->mdio.dev, &bcm54991e_group))
++		phydev_warn(phydev, "no wan_temp, wan_snr and wan_cable_test\n");
++	return 0;
++}
++
+ static struct phy_driver bcm84881_drivers[] = {
+ 	{
+ 		.phy_id		= 0xae025150,
+@@ -256,6 +1112,20 @@
+ 		.config_aneg	= bcm84881_config_aneg,
+ 		.aneg_done	= bcm84881_aneg_done,
+ 		.read_status	= bcm84881_read_status,
++	}, {
++		PHY_ID_MATCH_MODEL(0x35905090),
++		.name		= "Broadcom BCM54991E",
++		.probe		= bcm54991e_probe,
++		.get_features	= bcm54991e_get_features,
++		.config_init	= bcm54991e_config_init,
++		.config_aneg	= bcm54991e_config_aneg,
++		.aneg_done	= bcm84881_aneg_done,
++		.read_status	= bcm54991e_read_status,
++		.suspend	= bcm54991e_suspend,
++		.resume		= bcm54991e_resume,
++		.get_sset_count	= bcm54991e_get_sset_count,
++		.get_strings	= bcm54991e_get_strings,
++		.get_stats	= bcm54991e_get_stats,
+ 	},
+ };
+ 
+@@ -264,9 +1134,11 @@
+ /* FIXME: module auto-loading for Clause 45 PHYs seems non-functional */
+ static const struct mdio_device_id __maybe_unused bcm84881_tbl[] = {
+ 	{ 0xae025150, 0xfffffff0 },
++	{ PHY_ID_MATCH_MODEL(0x35905090) },
+ 	{ },
+ };
+ MODULE_AUTHOR("Russell King");
+ MODULE_DESCRIPTION("Broadcom BCM84881 PHY driver");
+ MODULE_DEVICE_TABLE(mdio, bcm84881_tbl);
+ MODULE_LICENSE("GPL");
++MODULE_FIRMWARE(B5_FW_NAME);

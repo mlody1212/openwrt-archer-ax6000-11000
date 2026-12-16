@@ -1,0 +1,59 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Tue, 29 Sep 2026 23:00:00 +0200
+Subject: [PATCH] wifi: brcmfmac: BCA AP: airtime fairness as the vendors set it
+
+Airtime fairness makes the firmware share an AP's airtime between its
+clients instead of its frames, so a slow client - far away, on 2.4 GHz,
+on an older standard - cannot use up the airtime of the fast ones. The
+BCM43684 BCA firmware has it ("atf") but starts with it off, while the
+vendors turn it on for every radio: TP-Link's firmware for the Archer
+AX6000 sets airtime_fairness=on, kept as wl_atf=1 in its nvram.
+
+Set it with the radio down, next to STBC and the HE features (patch
+750), from a bca_atf parameter that is on by default, so the two can be
+compared with several clients.
+
+Checked on the Archer AX6000 v1: "atf" reads 0 on both radios as the
+driver leaves them, and the Netgear RAXE500 build of the firmware
+(17.10.188.75) refuses to set it, radio down or up, with BCME_UNSUPPORTED:
+it has the iovar but not the feature. The attempt costs one non-fatal
+message per AP start and takes effect on a firmware that has it.
+
+Sources: the atf iovar as the wl utility of the stock firmware names it;
+the setting from the stock configuration.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -5751,6 +5751,18 @@ module_param_named(bca_stbc, brcmf_bca_s
+ MODULE_PARM_DESC(bca_stbc,
+ 		 "BCA firmware AP: STBC as the vendor sets it, TX auto and RX one stream (default: on)");
+ 
++/*
++ * Airtime fairness: the firmware shares the airtime of an AP between its
++ * clients instead of sharing frames, so a slow client (far away, on 2.4 GHz,
++ * an older standard) cannot use up the airtime of the fast ones. It is off in
++ * the firmware; the vendors turn it on for every radio (TP-Link:
++ * airtime_fairness=on, wl_atf=1). Set with the radio down, like the rest.
++ */
++static bool brcmf_bca_atf = true;
++module_param_named(bca_atf, brcmf_bca_atf, bool, 0644);
++MODULE_PARM_DESC(bca_atf,
++		 "BCA firmware AP: airtime fairness as the vendor sets it (default: on)");
++
+ static int brcmf_bca_he_features = -1;
+ module_param_named(he_features, brcmf_bca_he_features, int, 0644);
+ MODULE_PARM_DESC(he_features,
+@@ -5785,6 +5797,11 @@ static void brcmf_bca_ap_config(struct b
+ 		bphy_err(drvr, "STBC %s: %d (non-fatal)\n",
+ 			 brcmf_bca_stbc ? "on" : "off", err);
+ 
++	err = brcmf_fil_iovar_int_set(ifp, "atf", brcmf_bca_atf);
++	if (err)
++		bphy_err(drvr, "airtime fairness %s: %d (non-fatal)\n",
++			 brcmf_bca_atf ? "on" : "off", err);
++
+ 	if (brcmf_bca_he_features < 0)
+ 		return;
+ 	he.id = cpu_to_le16(BRCMF_HE_CMD_FEATURES);

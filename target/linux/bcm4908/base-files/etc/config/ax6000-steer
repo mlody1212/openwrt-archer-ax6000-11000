@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# Automatic 2.4 -> 5 GHz steering with 802.11v (task #66/#75, ax6000-btm daemon).
+#
+# A client on 2.4 GHz that supports BSS transition and is heard at least as well
+# as min_signal (dBm) is asked to move to the 5 GHz BSS with the same SSID. A
+# refusal is repeated only after 'backoff' seconds, doubled each time, at most
+# every six hours. Devices pinned to 2.4 GHz in /etc/config/wifiband are skipped.
+
+config steer 'main'
+	option enabled '1'
+	option interval '20'
+	option min_signal '-65'
+	option backoff '600'

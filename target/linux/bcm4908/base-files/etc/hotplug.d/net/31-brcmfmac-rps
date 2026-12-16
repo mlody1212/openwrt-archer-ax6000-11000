@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# Receive packet steering for the BCM43684 AP interfaces (tasks #88, #112).
+#
+# The rules live in one place, usr/libexec/platform/packet-steering.sh: the AP
+# interfaces steer away from the CPU that polls their radio (.../device/poll_cpu,
+# patch 732), eth0 away from the 5 GHz one. OpenWrt's packet steering runs before
+# the radios exist - they come up 35-60 s into boot - so run it again when an AP
+# interface appears: as wlanN ("add") and after the rename to phyN-apM ("move").
+
+case "$ACTION" in
+add | move) ;;
+*) exit 0 ;;
+esac
+
+case "$INTERFACE" in
+phy*-ap* | wlan*) ;;
+*) exit 0 ;;
+esac
+
+case "$(readlink -f "/sys/class/net/$INTERFACE/device/driver" 2>/dev/null)" in
+*/brcmfmac) ;;
+*) exit 0 ;;
+esac
+
+/etc/init.d/packet_steering reload

@@ -1,0 +1,136 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# Bluetooth (BCM20704 on the high speed UART, task #120) on the Archer AX6000.
+#
+#   ax6000-bt addr      give the controller the LAN MAC as its public address
+#                       (run at boot by /etc/init.d/ax6000-bt)
+#   ax6000-bt name      name the adapter after the model, like stock, unless
+#                       bluetoothd's main.conf already has a Name (at boot, before
+#                       bluetoothd starts)
+#   ax6000-bt status    the controller as the kernel sees it, and the address it
+#                       should have
+#
+# The patch RAM (.hcd, from the stock firmware) sets 20:70:3A:01:0B:6F, so every
+# unit would show the same address. Stock TP-Link gives the controller the LAN
+# MAC: app_manager_tp reads "getfirm MAC" straight into BSA_DmSetConfig, nothing
+# added. Here the same address goes in through the kernel: MGMT Set Public
+# Address, which wants the controller powered off, then powers it up once to
+# program it (btbcm_set_bdaddr). It lasts until the controller is set up again
+# (next boot, hci_uart reload).
+#
+# btmgmt takes its commands on stdin here: with a command in its arguments and
+# stdin not a terminal (init scripts, ssh) it prints nothing and does nothing.
+
+ESC=$(printf '\033')
+
+log() {
+	echo "$*"
+	logger -t ax6000-bt "$*"
+}
+
+# mgmt <seconds to wait for the answers> <command>...
+mgmt() {
+	local wait="$1" c
+
+	shift
+	{
+		for c in "$@"; do
+			echo "$c"
+			sleep 1
+		done
+		sleep "$wait"
+	} | btmgmt --index 0 2>/dev/null |
+		sed "s/$ESC\[[0-9;]*[a-zA-Z]//g; s/\[[a-z0-9]*\]> *//g" | tr -d '\r'
+}
+
+# the controller's address once it has finished its set-up, else nothing
+cur_addr() {
+	mgmt 1 info | sed -n 's/^[[:space:]]*addr \([0-9A-F:]\{17\}\) .*/\1/p' | head -n 1
+}
+
+powered() {
+	mgmt 1 info | grep -q 'current settings:.* powered'
+}
+
+lan_mac() {
+	local mac
+
+	mac=$(jsonfilter -i /etc/board.json -e '@.network.lan.macaddr' 2>/dev/null)
+	if [ -z "$mac" ]; then
+		. /lib/functions/system.sh
+		. /lib/ax6000/tp-data.sh
+		mac=$(macaddr_canonicalize "$(tp_data_get mac)")
+	fi
+	echo "$mac" | tr 'a-f' 'A-F'
+}
+
+# Stock names the adapter after the model: app_manager_tp takes "getfirm MODEL",
+# the product_name of tp_data ("Archer AX6000"; "Archer C5400X" when that fails).
+# Without a Name in main.conf bluetoothd calls it "BlueZ <version>".
+model_name() {
+	local n
+
+	. /lib/ax6000/tp-data.sh
+	n=$(tp_data_get product_name)
+	# an older /etc/ax6000-unit has no product_name: take the DT model instead
+	[ -n "$n" ] || n=$(sed -e 's/^TP-Link //' -e 's/ v[0-9.]*$//' /tmp/sysinfo/model 2>/dev/null)
+	echo "${n:-Archer AX6000}"
+}
+
+set_name() {
+	local conf=/etc/bluetooth/main.conf n
+
+	[ -f "$conf" ] || return 0
+	grep -q '^[[:space:]]*Name[[:space:]]*=' "$conf" && return 0
+	n=$(model_name)
+	sed -i "/^\[General\]/a Name = $n" "$conf" && log "adapter name: $n (the model, like stock)"
+}
+
+set_addr() {
+	local want cur on n=0
+
+	want=$(lan_mac)
+	[ -n "$want" ] || { log "no LAN MAC, public address left as it is"; return 1; }
+
+	# hci0 appears when hci_uart loads; the address shows once the patch RAM
+	# is in, about 3 s later
+	while :; do
+		[ -d /sys/class/bluetooth/hci0 ] && cur=$(cur_addr) && [ -n "$cur" ] && break
+		n=$((n + 1))
+		[ $n -ge 20 ] && { log "no Bluetooth controller set up after 20 tries"; return 1; }
+		sleep 1
+	done
+
+	[ "$cur" = "$want" ] && { log "public address already $want"; return 0; }
+
+	powered && on=1
+	mgmt 2 "power off" "public-addr $want" >/dev/null
+	cur=$(cur_addr)
+	# bluetoothd powers a new adapter up by itself, but not one it already had
+	[ -n "$on" ] && ! powered && mgmt 1 "power on" >/dev/null
+
+	if [ "$cur" = "$want" ]; then
+		log "public address $want (the LAN MAC, like stock)"
+	else
+		log "public address still ${cur:-unknown}, wanted $want"
+		return 1
+	fi
+}
+
+case "$1" in
+addr)
+	set_addr
+	;;
+name)
+	set_name
+	;;
+status)
+	echo "LAN MAC (address to have): $(lan_mac)"
+	mgmt 1 info | grep -E 'addr |settings:|name |options:' | sed 's/^[[:space:]]*//'
+	;;
+*)
+	echo "usage: $0 addr|name|status" >&2
+	exit 1
+	;;
+esac

@@ -1,0 +1,64 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sat, 03 Oct 2026 15:50:00 +0200
+Subject: [PATCH] arm64: dts: bcmbca: add TP-Link Archer AX6000 v1 LAN 5-8 build
+
+A second device tree for the same board. SF2 port 7 goes over the crossbar
+to RGMII and the BCM53134S behind sockets 5-8 instead of the SerDes and the
+2.5G WAN PHY; without the Runner only one of the two works at a time, so the
+default build keeps the WAN and this one trades it for the four sockets.
+The board name stays tplink,archer-ax6000-v1, the model names the build.
+
+The dtb is listed apart from the default one on purpose: there the next
+patch of the AX11000 tree adds its own line, and the two would collide.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+
+--- a/arch/arm64/boot/dts/broadcom/bcmbca/Makefile
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/Makefile
+@@ -3,6 +3,7 @@ dtb-$(CONFIG_ARCH_BCMBCA) += \
+ 				bcm4906-netgear-r8000p.dtb \
+ 				bcm4906-tplink-archer-c2300-v1.dtb \
+ 				bcm4906-zyxel-ex3510b.dtb \
++				bcm4908-tplink-archer-ax6000-v1-lan58.dtb \
+ 				bcm4908-asus-gt-ac5300.dtb \
+ 				bcm4908-netgear-raxe500.dtb \
+ 				bcm4908-tplink-archer-ax6000-v1.dtb \
+--- /dev/null
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-tplink-archer-ax6000-v1-lan58.dts
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
++/*
++ * TP-Link Archer AX6000 v1, LAN 5-8 build (tasks #132, #48).
++ *
++ * The crossbar of the BCM4908 gives SF2 port 7 either the SerDes (the 2.5G WAN
++ * PHY, the default build) or RGMII (the BCM53134S behind sockets 5-8), and
++ * without the Runner (#47) only one of the two works at a time. This build takes
++ * RGMII: sockets 5-8 work, the 2.5G WAN socket does not. The 53134 is set up
++ * outside DSA by /etc/init.d/bcm53134 (MDIO pseudo-PHY 0x1e) and the CPU sees
++ * the four sockets as the one netdev "sw". Port 7 as in the working LAN 5-8
++ * images of 2026-07-11; patch 704 leaves the crossbar alone in RGMII mode.
++ *
++ * The board name (first compatible) stays the same, because the scripts of the
++ * port key on it; board.d tells the builds apart by the model below. The WAN
++ * PHY node stays as it is: it keeps the MDIO pinmux the 53134 needs.
++ */
++
++#include "bcm4908-tplink-archer-ax6000-v1.dts"
++
++/ {
++	model = "TP-Link Archer AX6000 v1 (LAN 5-8)";
++};
++
++&ports {
++	port@7 {
++		phy-mode = "rgmii-txid";
++		/delete-property/ phy-handle;
++		label = "sw";
++
++		fixed-link {
++			speed = <1000>;
++			full-duplex;
++		};
++	};
++};

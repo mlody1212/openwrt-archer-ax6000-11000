@@ -1,0 +1,46 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# Add button sections that a config from an older image is missing (task #64).
+#
+# /etc/config/ survives sysupgrade, so shipping a new /etc/config/buttons is not
+# enough - the preserved copy wins and the new buttons never appear in LuCI. Add
+# only what is absent, so anything the user changed stays untouched.
+#
+# Also drops the "custom" action if it is still set: the handler for it was
+# removed on security grounds (it ran an arbitrary shell command from uci as
+# root, on a box with no root password). dispatch already ignores unknown
+# actions, but leaving the word in the config makes it look supported.
+
+_add() {	# section action enabled
+	[ "$(uci -q get "buttons.$1")" = "button" ] && return 0
+	uci -q set "buttons.$1=button"
+	uci -q set "buttons.$1.action=$2"
+	uci -q set "buttons.$1.enabled=$3"
+	logger -t buttons "added missing '$1' section (action=$2 enabled=$3)"
+	_changed=1
+}
+
+_changed=0
+
+[ -f /etc/config/buttons ] || touch /etc/config/buttons
+
+# LED button, GPIO22. Enabled with the night-mode toggle, which is what the
+# led-ax6000 hotplug did on its own before it started routing through dispatch.
+_add led leds 1
+
+# WPS button, GPIO23. Off on purpose: with no action set, /etc/rc.wps/10-ax6000-button
+# hands the press back to the stock WPS pairing scripts.
+_add wps none 0
+
+for _s in $(uci -q show buttons | sed -n 's/^buttons\.\([^.=]*\)=button$/\1/p'); do
+	[ "$(uci -q get "buttons.$_s.action")" = "custom" ] || continue
+	uci -q set "buttons.$_s.action=none"
+	uci -q delete "buttons.$_s.command"
+	logger -t buttons "$_s: action 'custom' removed (security) -> none"
+	_changed=1
+done
+
+[ "$_changed" = 1 ] && uci -q commit buttons
+
+exit 0

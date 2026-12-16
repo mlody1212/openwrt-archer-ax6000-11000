@@ -1,0 +1,113 @@
+# TP-Link Archer AX6000 v1 and Archer AX11000 v1 (Broadcom BCM4908) - OpenWrt port
+
+This repository is upstream OpenWrt (main of 15 December 2026, Linux 6.18.67) with a port to the TP-Link Archer
+AX6000 v1 and Archer AX11000 v1 on top, in one commit. It is the latest reasonably stable state of the port. It holds
+source code only: no images, and no vendor firmware, which is proprietary (Broadcom, TP-Link, Netgear) and comes from
+the vendors' own downloads (`ax6000/FIRMWARE.md`).
+
+This file says how to build and flash an image. The documentation will follow later; it will be based on the drivers
+as they are merged into mainline Linux.
+
+The driver for the Runner (the BCM4908's packet accelerator, RDP) will follow later too, so in this version routing,
+NAT and Wi-Fi traffic go through the CPU. The driver exists, but the logs of a router in daily use showed a serious
+problem: three times between 13 November and 5 December 2026, some of the 13 words in the Runner's own memory that
+hold the addresses of its tables and packet buffers changed, and the driver's watchdog had to restart the Runner each
+time. It is not known yet whether the driver or the Runner's own firmware changes them.
+
+The port was made for use in Denmark and tested there, so the Wi-Fi country is DK unless you change it ("Wi-Fi
+country" below).
+
+Tested on 15 December 2026, briefly, on one Archer AX6000 v1: LAN at 941 Mb/s, the WAN linked at 2.5 Gb/s, and a
+2.4 GHz access point stopped and started 18 times under broadcast load. Not tested on this version: 5 GHz, Wi-Fi
+clients, WAN throughput, and the Archer AX11000 v1 (its image builds, but has not been flashed on one).
+
+Report problems with this port here, not to OpenWrt: OpenWrt does not support these routers.
+
+---
+
+## Building
+
+You need what OpenWrt's build system needs on a Linux host, about 45 GB of free disk space, and for the vendor
+firmware `curl`, `unzip`, `tar`, `unsquashfs` (squashfs-tools) and binwalk 3 with ubi_reader and jefferson (binwalk
+uses them for the UBI and JFFS2 file systems of TP-Link's images; checked with binwalk 3.1).
+
+```sh
+git clone <this repository> openwrt
+
+# 1. vendor firmware: download it from the vendors into a directory of its own (about 3.1 GB; 46 MB more for the
+#    Archer AX11000 v1) and unpack what the port needs
+mkdir vendor && cd vendor
+curl -f -g -L -O 'https://www.downloads.netgear.com/files/GDC/RAXE500/RAXE500-V1.2.14.114_2.0.67.zip'
+curl -f -g -L -O 'https://static.tp-link.com/upload/firmware/2025/202508/20250827/ax6000v2-ax6000v1-up-ver1-4-3-P1[20250725-rel18118].zip'
+curl -f -g -L -O 'https://static.tp-link.com/upload/gpl-code/2026/202611/20261109/GPL_AX6000v1.tar.gz'
+curl -f -g -L -O 'https://static.tp-link.com/upload/gpl-code/2024/202405/20240517/GPL_Archer_BE900v2.tar.gz'
+unzip -q RAXE500-V1.2.14.114_2.0.67.zip -d raxe500
+# the RAXE500's root file system is a squashfs at byte 5525014 of its image
+unsquashfs -q -o 5525014 -d raxe500/root raxe500/RAXE500-V1.2.14.114_2.0.67.chk etc/wlan/dhd/43684b0/rtecdc.bin
+unzip -q 'ax6000v2-ax6000v1-up-ver1-4-3-P1[20250725-rel18118].zip' -d ax6000
+binwalk -q -eM -C ax6000/unpacked ax6000/*.bin
+mkdir gpl
+tar xzf GPL_AX6000v1.tar.gz -C gpl --wildcards '*/rdp/projects/WL4908/firmware_bin/*' '*/bcm5499x_a0_firmware.h'
+tar xzf GPL_Archer_BE900v2.tar.gz -C gpl --wildcards '*/blackfin_b0_firmware.bin'
+#    Archer AX11000 v1 only:
+curl -f -g -L -O 'https://static.tp-link.com/upload/firmware/2025/202509/20250905/ax11000v2-ax11000v1-up-ver2-2-1-P1[20250725-rel9119].zip'
+unzip -q 'ax11000v2-ax11000v1-up-ver2-2-1-P1[20250725-rel9119].zip' -d ax11000
+binwalk -q -eM -C ax11000/unpacked ax11000/*.bin
+cd ../openwrt
+
+# 2. put the vendor files into the tree. Each one is checked: EXACT is the tested file, VARIANT what TP-Link's
+#    downloads give for the AX6000 cferam and the Wi-Fi NVRAM files (ax6000/FIRMWARE.md). Any other file is not
+#    written, and the script ends with an error.
+ax6000/scripts/extract-firmware.py --raxe500-rootfs ../vendor/raxe500 --ax6000-rootfs ../vendor/ax6000 \
+	--ax6000-bootfs ../vendor/ax6000 --ax6000-gpl ../vendor/gpl --be900v2-gpl ../vendor/gpl
+#    Archer AX11000 v1: add --ax11000-bootfs ../vendor/ax11000 --ax11000-rootfs ../vendor/ax11000 (its cferam and
+#    Wi-Fi NVRAM; without the NVRAM its radios would start with the AX6000's settings)
+
+# 3. feeds - feeds.conf.default carries "src-link ax6000 ../ax6000/feed"
+./scripts/feeds update -a && ./scripts/feeds install -a
+ax6000/scripts/apply-feed-patches.sh     # our patches to the feeds (ax6000/feed-patches/<feed>/), e.g. LuCI
+
+# 4. configuration - base + dev + full + bt (Archer AX11000 v1: ax6000/profiles/ax11000.seed last)
+cat ax6000/profiles/base.seed ax6000/profiles/dev.seed ax6000/profiles/full.seed ax6000/profiles/bt.seed > .config
+make defconfig
+
+# 5. build
+make -j"$(nproc)"
+```
+
+Profiles (the headers of the files say more): `base` - device, firmware, LuCI with the board pages, Wi-Fi, USB;
+`dev` - development and test tools (/dev/mem, iperf3, tcpdump...; meant to be left out for production, but an image
+without it has not been tested); `full` - what the stock firmware offers on top (UPnP, NAT helpers, SQM, DDNS,
+WireGuard, IGMP proxy); `bt` - Bluetooth; `ax11000` - last, switches the device to the AX11000 v1 (LAN 192.168.2.1).
+In a tree that built the AX6000 before, run `make package/base-files/clean` first: `base-files` does not rebuild when
+only the preinit address changes, and the image would keep the old one.
+
+Image: `bin/targets/bcm4908/generic/openwrt-bcm4908-generic-tplink_archer-ax6000-v1-squashfs.bin`. The build also
+makes images for the other boards of the target (other vendors' boards and the LAN 5-8 variants); use the one for
+your board (Archer AX11000 v1: `...-tplink_archer-ax11000-v1-squashfs.bin`, made only when its cferam is in the tree).
+
+**Kernel size:** the CFE loads the kernel at 0x80000 and the device tree at 0xf00000, so the kernel in memory
+(`_end` - `_text` of `vmlinux`, BSS included) must stay below 0xe80000; on 6.18 `CONFIG_LOG_BUF_SHIFT=18` keeps it at
+0xda0000. A bigger kernel overwrites the device tree and the router stops right after the CFE, without a message.
+Check it after adding kernel options:
+`readelf -sW build_dir/target-*/linux-bcm4908_generic/linux-6.18.*/vmlinux | grep -E ' (_text|_end)$'`.
+
+## Flashing
+
+The first time, and to recover a router, flash it from the bootloader (CFE) over TFTP. Give the PC the address
+192.168.0.66 (netmask 255.255.255.0) and serve the image from a TFTP server under the name `AX6000v1_tp_recovery.bin`
+(Archer AX11000 v1: `AX11000v1_tp_recovery.bin`). Connect the PC to the router (on the Archer AX6000 v1 to one of the
+LAN sockets 1-4), unplug the router's power, hold Reset, plug the power back in and let Reset go after 5-10 seconds:
+the CFE fetches the file and writes it. Later images can go in with `sysupgrade` from OpenWrt.
+
+First boot: 192.168.1.1 (Archer AX11000 v1: 192.168.2.1), root without a password, Wi-Fi off until a key is set.
+
+## Wi-Fi country
+
+A fresh configuration gets the country DK, because the port was made and tested in Denmark. Anywhere else set your
+own: after the first boot in LuCI or as `option country` in `/etc/config/wireless` (a country set by hand is kept),
+or before building in `COUNTRY_OVERRIDE` in `target/linux/bcm4908/base-files/lib/ax6000/wifi-config.sh`. With
+`COUNTRY_OVERRIDE` empty, the country comes from the router's factory data (`wlan_nvram`, else `tp_data`; not tested
+on this version). If that holds no usable code (for example `EU`), no country is set: the kernel stays on the world
+regulatory domain, and the Wi-Fi firmware keeps the country code `ALL` from its NVRAM file instead of a real country.
+Set a country then.

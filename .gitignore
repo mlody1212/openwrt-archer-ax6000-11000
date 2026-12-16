@@ -36,3 +36,13 @@ git-src
 .ccache
 .sccache
 .vscode*
+
+# TP-Link Archer AX6000 v1 port: vendor firmware is not part of this repository.
+# ax6000/scripts/install-firmware.sh puts it here (see ax6000/FIRMWARE.md).
+/package/firmware/bcm43684-firmware/files/
+/package/firmware/bcm5499x-firmware/files/
+/package/firmware/bcm20704-firmware/files/
+/package/firmware/bcm4908-runner-firmware/files/
+# TP-Link's AX6000 v1 GPL code, if unpacked inside the tree.
+/ax6000/gpl
+/package/kernel/bcm63xx-cfe/files/

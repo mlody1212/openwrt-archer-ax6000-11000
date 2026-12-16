@@ -1,0 +1,290 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# 802.11v BSS transition for the Archer AX6000 (task #66, patch 745).
+#
+#   ax6000-btm steer <mac> <2g|5g> [imminent]
+#   ax6000-btm status
+#   ax6000-btm auto        one pass of the automatic 2.4 -> 5 GHz steering
+#   ax6000-btm daemon      the same every "interval" seconds (/etc/init.d/ax6000-steer)
+#
+# "steer" sends a connected client a BSS Transition Management request that
+# names our BSS on the other band (the same SSID with Smart Connect) as its
+# preferred candidate. The client decides; most move within a few seconds, some
+# ignore the request. With "imminent" the request also says the client will be
+# disassociated, and hostapd does that about 5 s later (50 beacon intervals) if
+# it has not moved. Nothing is banned here - holding a client on a band stays
+# with ax6000-bandpin.
+#
+# The neighbor report is built here instead of taken from hostapd's
+# rrm_nr_get_own: that call switches neighbor reports on in hostapd and rebuilds
+# the beacon, a side effect nobody asked for just to move one client.
+#
+# Exit status: 0 the client is on that band, 1 error or the client stayed,
+# 2 the client does not advertise BSS transition support (nothing sent),
+# 3 the client is not connected.
+
+log() {
+	logger -t btm "$@"
+	echo "$@"
+}
+
+hostapd_ifaces() {
+	# "hostapd" and "hostapd-auth" are the daemon-wide objects, not BSSes.
+	ubus list 2>/dev/null | sed -n 's/^hostapd\.\(.*\)$/\1/p'
+}
+
+status_field() {
+	ubus call "hostapd.$1" get_status 2>/dev/null | jsonfilter -e "@.$2"
+}
+
+band_of() {
+	local freq
+
+	freq=$(status_field "$1" freq)
+	[ -n "$freq" ] || return 1
+	[ "$freq" -lt 3000 ] && echo 2g || echo 5g
+}
+
+# client_field <iface> <mac> <field>; fails when the client is not on <iface>
+client_field() {
+	ubus call "hostapd.$1" get_clients 2>/dev/null |
+		jsonfilter -e "@.clients[\"$2\"].$3"
+}
+
+# Global operating class of a 20 MHz channel (802.11-2020 Annex E, table E-4).
+# The 20 MHz class keeps (class, channel) unambiguous: hostapd reports the class
+# of the whole 160 MHz channel (129), whose channel set is centre frequencies.
+op_class20() {
+	if [ "$1" -le 13 ]; then echo 81
+	elif [ "$1" -le 48 ]; then echo 115
+	elif [ "$1" -le 64 ]; then echo 118
+	elif [ "$1" -le 144 ]; then echo 121
+	else echo 125
+	fi
+}
+
+# Neighbor Report element body (802.11-2020 9.4.2.36) for one of our own BSSes:
+# BSSID, BSSID Information, operating class, channel, PHY type, then the BSS
+# Transition Candidate Preference subelement (3) at 255. BSSID Information,
+# little endian: reachable, security and key scope (same hostapd, same key), QoS,
+# HT and HE, on 5 GHz also spectrum management and VHT. PHY type 9 is VHT, 7 HT.
+neighbor_report() {
+	local iface="$1" bssid ch info phy
+
+	bssid=$(tr -d ':\n' < "/sys/class/net/$iface/address") || return 1
+	ch=$(status_field "$iface" channel)
+	[ -n "$ch" ] || return 1
+	if [ "$(band_of "$iface")" = 2g ]; then
+		info=2f480000 phy=07
+	else
+		info=3f580000 phy=09
+	fi
+	printf '%s%s%02x%02x%s0301ff\n' "$bssid" "$info" \
+		"$(op_class20 "$ch")" "$ch" "$phy"
+}
+
+steer() {
+	local mac band mode iface b src srcband dst ssid ext nr tok req i
+
+	mac=$(echo "$1" | tr 'A-Z' 'a-z')
+	band="$2"
+	mode="$3"
+
+	case "$band" in
+	2g | 5g) ;;
+	*) echo "band must be 2g or 5g" >&2; return 1 ;;
+	esac
+
+	for iface in $(hostapd_ifaces); do
+		b=$(band_of "$iface") || continue
+		if client_field "$iface" "$mac" aid >/dev/null; then
+			src="$iface"
+			srcband="$b"
+			break
+		fi
+	done
+
+	[ -n "$src" ] || { echo "$mac is not connected"; return 3; }
+	[ "$srcband" = "$band" ] && { echo "$mac is already on $band ($src)"; return 0; }
+
+	# the BSS with the same SSID on the other band: a radio can carry more than
+	# one (main network and guests), and a client only moves within its network
+	ssid=$(status_field "$src" ssid)
+	for iface in $(hostapd_ifaces); do
+		[ "$(band_of "$iface")" = "$band" ] || continue
+		[ "$(status_field "$iface" ssid)" = "$ssid" ] || continue
+		dst="$iface"
+		break
+	done
+	[ -n "$dst" ] || { echo "no '$ssid' access point on $band"; return 1; }
+	[ "$(status_field "$dst" status)" = ENABLED ] || \
+		{ echo "$dst is not up"; return 1; }
+	[ "$(status_field "$dst" dfs.cac_active)" = true ] && \
+		{ echo "$dst is still in its radar check (CAC)"; return 1; }
+
+	# Extended Capabilities bit 19 = BSS Transition
+	ext=$(client_field "$src" "$mac" 'extended_capabilities[2]')
+	[ $(( ${ext:-0} & 8 )) -ne 0 ] || \
+		{ echo "$mac does not advertise BSS transition support"; return 2; }
+
+	nr=$(neighbor_report "$dst") || { echo "cannot describe $dst"; return 1; }
+	tok=$(( $(date +%s) % 255 + 1 ))
+
+	# mbo_reason, cell_pref and reassoc_delay are always passed: hostapd leaves
+	# them uninitialised when they are missing and may then refuse the request.
+	req="\"addr\":\"$mac\",\"neighbors\":[\"$nr\"],\"abridged\":true"
+	req="$req,\"validity_period\":255,\"dialog_token\":$tok"
+	req="$req,\"mbo_reason\":0,\"cell_pref\":255,\"reassoc_delay\":0"
+	[ "$mode" = imminent ] && \
+		req="$req,\"disassociation_imminent\":true,\"disassociation_timer\":50"
+
+	ubus call "hostapd.$src" bss_transition_request "{$req}" >/dev/null || \
+		{ log "$mac: hostapd refused the BSS transition request"; return 1; }
+	log "$mac: asked to move $src -> $dst${mode:+ ($mode)}, token $tok"
+
+	i=0
+	while [ $i -lt 10 ]; do
+		sleep 1
+		if client_field "$dst" "$mac" aid >/dev/null; then
+			log "$mac: now on $band ($dst)"
+			return 0
+		fi
+		i=$((i + 1))
+	done
+	log "$mac: still on $srcband after 10 s"
+	return 1
+}
+
+# ---------- automatic steering to 5 GHz (task #66/#75) ---------------------------
+#
+# A client on a 2.4 GHz BSS that supports BSS transition and hears us at least as
+# well as min_signal is asked, politely (no disassociation), to move to the 5 GHz
+# BSS with the same SSID - once that BSS is up and past its radar check. This is
+# what makes a phone that landed on 2.4 GHz while 5 GHz was still starting come
+# back. hostapd cannot tell us whether a client has 5 GHz at all (FullMAC, no
+# capabilities in get_clients), so a refusal is simply not repeated for "backoff"
+# seconds, doubled after each further refusal up to six hours. Clients pinned to
+# 2.4 GHz with ax6000-bandpin are left alone. Config: /etc/config/ax6000-steer.
+STEER_STATE=/tmp/ax6000-steer
+
+steer_config() {
+	STEER_INTERVAL=$(uci -q get ax6000-steer.main.interval || echo 20)
+	STEER_MIN_SIGNAL=$(uci -q get ax6000-steer.main.min_signal || echo -65)
+	STEER_BACKOFF=$(uci -q get ax6000-steer.main.backoff || echo 600)
+	[ "$STEER_INTERVAL" -ge 5 ] 2>/dev/null || STEER_INTERVAL=20
+	[ "$STEER_BACKOFF" -ge 60 ] 2>/dev/null || STEER_BACKOFF=600
+}
+
+pinned_2g() {
+	local s
+
+	[ "$(uci -q get wifiband.global.enabled)" = 1 ] || return 1
+	for s in $(uci -q show wifiband | sed -n "s/^wifiband\.\([^.]*\)=device$/\1/p"); do
+		[ "$(uci -q get "wifiband.$s.mac" | tr 'A-Z' 'a-z')" = "$1" ] || continue
+		[ "$(uci -q get "wifiband.$s.enabled")" = 0 ] && continue
+		[ "$(uci -q get "wifiband.$s.band")" = 2g ] && return 0
+	done
+	return 1
+}
+
+# the 5 GHz BSS with this SSID that can take clients now
+target_5g() {
+	local i
+
+	for i in $(hostapd_ifaces); do
+		[ "$(band_of "$i")" = 5g ] || continue
+		[ "$(status_field "$i" ssid)" = "$1" ] || continue
+		[ "$(status_field "$i" status)" = ENABLED ] || continue
+		[ "$(status_field "$i" dfs.cac_active)" = true ] && continue
+		echo "$i"
+		return 0
+	done
+	return 1
+}
+
+auto_once() {
+	local i2 c m sig ext st fails next now b rc
+
+	mkdir -p "$STEER_STATE"
+	for i2 in $(hostapd_ifaces); do
+		[ "$(band_of "$i2")" = 2g ] || continue
+		target_5g "$(status_field "$i2" ssid)" >/dev/null || continue
+
+		c=$(ubus call "hostapd.$i2" get_clients 2>/dev/null)
+		for m in $(echo "$c" | sed -n 's/.*"\([0-9a-f:]\{17\}\)": {.*/\1/p'); do
+			sig=$(echo "$c" | jsonfilter -e "@.clients[\"$m\"].signal")
+			[ "${sig:--100}" -ge "$STEER_MIN_SIGNAL" ] 2>/dev/null || continue
+			ext=$(echo "$c" | jsonfilter -e "@.clients[\"$m\"].extended_capabilities[2]")
+			[ $(( ${ext:-0} & 8 )) -ne 0 ] || continue
+			pinned_2g "$m" && continue
+
+			st="$STEER_STATE/$m"
+			fails=0
+			next=0
+			[ -f "$st" ] && read -r fails next < "$st"
+			now=$(date +%s)
+			[ "$now" -ge "${next:-0}" ] || continue
+
+			steer "$m" 5g >/dev/null
+			rc=$?
+			case "$rc" in
+			0) rm -f "$st" ;;
+			3) ;;	# gone meanwhile
+			*)
+				fails=$((fails + 1))
+				b=$((STEER_BACKOFF << (fails - 1)))
+				[ "$b" -le 21600 ] || b=21600
+				echo "$fails $((now + b))" > "$st"
+				log "$m: stays on 2.4 GHz, next try in $((b / 60)) min"
+				;;
+			esac
+		done
+	done
+}
+
+show_status() {
+	local iface c m ext
+
+	for iface in $(hostapd_ifaces); do
+		printf '%s (%s): BTM requests sent %s, responses %s, queries %s\n' \
+			"$iface" "$(band_of "$iface" || echo '?')" \
+			"$(status_field "$iface" wnm.bss_transition_request_tx)" \
+			"$(status_field "$iface" wnm.bss_transition_response_rx)" \
+			"$(status_field "$iface" wnm.bss_transition_query_rx)"
+		c=$(ubus call "hostapd.$iface" get_clients 2>/dev/null)
+		for m in $(echo "$c" | sed -n 's/.*"\([0-9a-f:]\{17\}\)": {.*/\1/p'); do
+			ext=$(echo "$c" | jsonfilter -e "@.clients[\"$m\"].extended_capabilities[2]")
+			printf '  %s  BSS transition: %s\n' "$m" \
+				"$([ $(( ${ext:-0} & 8 )) -ne 0 ] && echo yes || echo no)"
+		done
+	done
+}
+
+case "$1" in
+steer)
+	[ -n "$2" ] && [ -n "$3" ] || {
+		echo "usage: $0 steer <mac> <2g|5g> [imminent]" >&2
+		exit 1
+	}
+	steer "$2" "$3" "$4"
+	;;
+status)
+	show_status
+	;;
+auto)
+	steer_config
+	auto_once
+	;;
+daemon)
+	steer_config
+	while :; do
+		auto_once
+		sleep "$STEER_INTERVAL"
+	done
+	;;
+*)
+	echo "usage: $0 {steer <mac> <2g|5g> [imminent]|status|auto|daemon}" >&2
+	exit 1
+	;;
+esac

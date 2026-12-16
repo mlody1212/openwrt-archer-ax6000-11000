@@ -1,0 +1,85 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] luci-app-strongswan-swanctl: uptime in the router's time, not the browser's
+
+swanmon passes on strongSwan's "since" as charon formats it: the router's local
+time without a zone ("Oct 03 14:46:22 2026"). The status page handed it to new
+Date(), which reads it in the browser's time zone, so with the router in UTC and
+the browser in CEST the uptime came out two hours too long. Read the start as the
+router's local time and take it from the router's own local time (ubus system info
+"localtime"), so the browser's zone plays no part; without those the uptime is
+computed as before.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/applications/luci-app-strongswan-swanctl/htdocs/luci-static/resources/view/strongswan-swanctl/status.js
++++ b/applications/luci-app-strongswan-swanctl/htdocs/luci-static/resources/view/strongswan-swanctl/status.js
+@@ -14,6 +14,26 @@
+ 	expect: { }
+ });
+ 
++const callSystemInfo = rpc.declare({
++	object: 'system',
++	method: 'info'
++});
++
++// strongSwan gives its start as the router's local time without a zone
++// ("Oct 03 14:46:22 2026"). Read as such and taken from the router's own local
++// time (system info "localtime"), the uptime does not depend on the browser's
++// time zone; without those, it is computed in the browser as before.
++function uptimeSeconds(since, localtime) {
++	const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
++	const m = /^([A-Z][a-z]{2}) +(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/.exec(since || '');
++	const month = m ? months.indexOf(m[1]) : -1;
++
++	if (month < 0 || typeof localtime !== 'number')
++		return (new Date() - new Date(since)) / 1000;
++
++	return localtime - Date.UTC(+m[6], month, +m[2], +m[3], +m[4], +m[5]) / 1000;
++}
++
+ function formatTime(seconds, selectCount) {
+ 	const days = Math.floor(seconds / (60 * 60 * 24));
+ 	const hours = Math.floor(seconds / (60 * 60)) % 24;
+@@ -324,7 +344,8 @@
+ 			fs.exec_direct('/usr/sbin/swanmon', ['version'], 'json'),
+ 			fs.exec_direct('/usr/sbin/swanmon', ['stats'], 'json'),
+ 			callMapConns(),
+-			service.getState()
++			service.getState(),
++			L.resolveDefault(callSystemInfo(), {})
+ 		]);
+ 	},
+ 
+@@ -345,7 +366,7 @@
+ 	renderContent(results, container) {
+ 		const refresh = () => this.refreshContent(container)
+ 			.catch(e => ui.addNotification(null, E('p', e.message)));
+-		const [versionResult, statsResult, connectionResult, serviceState] = results;
++		const [versionResult, statsResult, connectionResult, serviceState, sysinfo] = results;
+ 		const node = E('div', [E('div')]);
+ 		const firstNode = node.firstElementChild;
+ 
+@@ -378,10 +399,9 @@
+ 			return r.data;
+ 		});
+ 
+-		const uptimeSeconds = (new Date() - new Date(stats.uptime.since)) / 1000;
+ 		const overviewSection = buildSection(_('Overview'), buildKeyValueTable([
+ 			[_('Version'), version.version],
+-			[_('Uptime'), formatTime(uptimeSeconds, 2)],
++			[_('Uptime'), formatTime(uptimeSeconds(stats.uptime.since, (sysinfo || {}).localtime), 2)],
+ 			[_('Daemon'), version.daemon],
+ 			[_('Active IKE_SAs'), stats.ikesas.total],
+ 			[_('Half-Open IKE_SAs'), stats.ikesas['half-open']]
+--- a/applications/luci-app-strongswan-swanctl/root/usr/share/rpcd/acl.d/luci-app-strongswan-swanctl.json
++++ b/applications/luci-app-strongswan-swanctl/root/usr/share/rpcd/acl.d/luci-app-strongswan-swanctl.json
+@@ -25,7 +25,8 @@
+ 			},
+ 			"ubus": {
+ 				"luci.swanctl": [ "list-algs", "map-conns", "read-log" ],
+-				"service": [ "list" ]
++				"service": [ "list" ],
++				"system": [ "info" ]
+ 			},
+ 			"uci": [ "ipsec" ]
+ 		},

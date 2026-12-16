@@ -1,0 +1,54 @@
+#!/bin/sh /etc/rc.common
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# Serve firmware requests that the kernel made before rootfs existed (task #71).
+#
+# cfg80211 is built into the kernel here (it has to be - brcmfmac is built in and
+# depends on it), so it asks for "regulatory.db" from its initcall, at ~6 s. The
+# rootfs is not mounted until ~13 s, so the direct load fails with -2 (ENOENT):
+#
+#   [ 6.09] regulatory.0: Direct firmware load for regulatory.db failed with error -2
+#   [ 6.10] regulatory.0: Falling back to sysfs fallback for: regulatory.db
+#   [69.65] cfg80211: failed to load regulatory.db
+#
+# CONFIG_FW_LOADER_USER_HELPER_FALLBACK=y (from OpenWrt's generic config) makes
+# the kernel park the request under /sys/class/firmware/<name>/ and wait 60 s for
+# userspace instead of giving up. Nothing was answering: there is no
+# /etc/hotplug.d/firmware/ handler, and adding one would not help anyway - the
+# uevent fires at 6 s, long before procd is up to dispatch it. The event is lost,
+# but the sysfs entry stays for the whole timeout, so it can simply be swept.
+#
+# Runs early on purpose: everything here must finish inside the kernel's 60 s
+# window, counted from ~6 s.
+#
+# Not specific to regulatory.db - any firmware requested too early gets served.
+
+START=05
+
+boot() {
+	local d name
+
+	for d in /sys/class/firmware/*; do
+		[ -e "$d/loading" ] || continue
+
+		name="${d##*/}"
+		if [ ! -f "/lib/firmware/$name" ]; then
+			# Nothing to give. Tell the kernel to stop waiting rather than
+			# let it burn the rest of the 60 s timeout.
+			echo -1 > "$d/loading" 2>/dev/null
+			logger -t fwload "no /lib/firmware/$name - request cancelled"
+			continue
+		fi
+
+		# The three-step protocol the kernel expects: 1 = start, write the
+		# bytes to "data", 0 = done. Writing -1 instead aborts.
+		if echo 1 > "$d/loading" 2>/dev/null &&
+		   cat "/lib/firmware/$name" > "$d/data" 2>/dev/null &&
+		   echo 0 > "$d/loading" 2>/dev/null; then
+			logger -t fwload "served $name from /lib/firmware"
+		else
+			echo -1 > "$d/loading" 2>/dev/null
+			logger -t fwload "failed to serve $name"
+		fi
+	done
+}

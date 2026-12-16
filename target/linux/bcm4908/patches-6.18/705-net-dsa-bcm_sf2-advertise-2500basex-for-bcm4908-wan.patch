@@ -1,0 +1,38 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Fri, 03 Jul 2026 00:00:00 +0000
+Subject: [PATCH] net: dsa: bcm_sf2: advertise 2500BASE-X + 2.5G for BCM4908 WAN port
+
+The BCM4908 crossbar internal port 7 can route to the on-chip SerDes/HSGMII
+for an external 2.5G PHY (BCM54991E "Blackfin" WAN PHY on the TP-Link Archer
+AX6000 v1: device-tree phy-mode "sgmii", 2500base-x at 2.5G, first tried
+with "2500base-x"). bcm_sf2_sw_get_caps() only
+advertised MII/GMII/RGMII + MAC_10/100/1000 for non-internal ports, so
+phylink_validate() rejected the 802.3z interface with -EINVAL and DSA failed
+to connect the WAN PHY ("failed to connect to PHY: -EINVAL, error -22 setting
+up PHY for ... port 7") — no 'wan' netdev. Advertise the SerDes interfaces and
+the 2.5G MAC capability for port 7 on BCM4908 so the WAN port comes up.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/dsa/bcm_sf2.c
++++ b/drivers/net/dsa/bcm_sf2.c
+@@ -749,6 +749,19 @@ static void bcm_sf2_sw_get_caps(struct dsa_switch *ds, int port,
+ 
+ 	config->mac_capabilities = MAC_ASYM_PAUSE | MAC_SYM_PAUSE |
+ 		MAC_10 | MAC_100 | MAC_1000;
++
++	/* BCM4908 crossbar internal port 7 routes to the on-chip SerDes/HSGMII for
++	 * an external 2.5G PHY (BCM54991E WAN on TP-Link Archer AX6000 v1, DT
++	 * phy-mode "sgmii", 2500base-x at 2.5G). The caps above only cover the RGMII/GPHY ports,
++	 * so phylink_validate() rejects the 802.3z interface with -EINVAL and the
++	 * 'wan' port never connects its PHY. Advertise the SerDes interfaces + the
++	 * 2.5G MAC capability so the WAN port comes up. */
++	if (priv->type == BCM4908_DEVICE_ID && port == 7) {
++		__set_bit(PHY_INTERFACE_MODE_2500BASEX, interfaces);
++		__set_bit(PHY_INTERFACE_MODE_1000BASEX, interfaces);
++		__set_bit(PHY_INTERFACE_MODE_SGMII, interfaces);
++		config->mac_capabilities |= MAC_2500FD;
++	}
+ }
+ 
+ static void bcm_sf2_sw_mac_config(struct phylink_config *config,

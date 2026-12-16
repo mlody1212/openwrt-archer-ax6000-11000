@@ -1,0 +1,13 @@
+{
+	"admin/system/ledcenter": {
+		"title": "LEDs (AX6000)",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "ledcenter"
+		},
+		"depends": {
+			"acl": [ "luci-app-ledcenter" ]
+		}
+	}
+}

@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# DEV profile: development and test tools on top of base.seed - debug info,
+# /dev/mem (regio, sf2-fc.sh), htop, iperf3, tcpdump, strace, socat, lsof,
+# pciutils/usbutils, i2c-tools, wpa_cli, nano. Every image tested so far had
+# these; keep them for the daily-use test (#128) so problems can be looked at on
+# the spot. Leave this profile out for a production image (#118: /dev/mem).
+CONFIG_COLLECT_KERNEL_DEBUG=y
+CONFIG_DEBUG=y
+CONFIG_HTOP_LMSENSORS=y
+CONFIG_KERNEL_DEBUG_GPIO=y
+CONFIG_KERNEL_DEVMEM=y
+CONFIG_PACKAGE_htop=y
+CONFIG_PACKAGE_i2c-tools=y
+CONFIG_PACKAGE_iperf3=y
+CONFIG_PACKAGE_libi2c=y
+CONFIG_PACKAGE_libiperf3=y
+CONFIG_PACKAGE_libncurses=y
+CONFIG_PACKAGE_libpcap=y
+CONFIG_PACKAGE_libpci=y
+CONFIG_PACKAGE_libusb-1.0=y
+CONFIG_PACKAGE_lsof=y
+CONFIG_PACKAGE_nano=y
+CONFIG_PACKAGE_pciids=y
+CONFIG_PACKAGE_pciutils=y
+CONFIG_PACKAGE_socat=y
+CONFIG_PACKAGE_strace=y
+CONFIG_PACKAGE_tcpdump=y
+CONFIG_PACKAGE_terminfo=y
+CONFIG_PACKAGE_usbids=y
+CONFIG_PACKAGE_usbutils=y
+CONFIG_PACKAGE_wpa-cli=y
+CONFIG_REPRODUCIBLE_DEBUG_INFO=y
+CONFIG_SDK=y

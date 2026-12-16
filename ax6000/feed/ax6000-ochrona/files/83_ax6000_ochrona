@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# The firewall includes the rules of ax6000-ochrona at the head of its WAN chains
+# (files written by /usr/sbin/ax6000-ochrona; a missing file is skipped).
+for c in input_wan forward_wan; do
+	s=ax6000_ochrona_$c
+	uci -q get firewall.$s >/dev/null && continue
+	uci -q batch <<EOF
+set firewall.$s=include
+set firewall.$s.type=nftables
+set firewall.$s.path=/var/run/ax6000-ochrona/$c.nft
+set firewall.$s.position=chain-prepend
+set firewall.$s.chain=$c
+EOF
+done
+uci -q commit firewall
+exit 0

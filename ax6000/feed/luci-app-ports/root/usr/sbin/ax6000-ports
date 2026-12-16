@@ -1,0 +1,1064 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+# Port status and speed forcing for both switches (task #63).
+#
+# Two switches, two mechanisms - there is no single code path that covers both:
+#
+#   SF2 (internal, LAN1-4 + WAN)
+#       Real DSA ports with their own netdevs, so phylink/ethtool does the work.
+#       Verified on hardware 2026-08-24: `ethtool -s lan1 speed 100 duplex full
+#       autoneg off` takes effect (Speed: 100Mb/s, Auto-negotiation: off) and
+#       `autoneg on` puts it back.
+#       NEVER poke the SF2 registers directly (0x800c0000 / 0x800c00c8). Writing
+#       them once killed LAN, LuCI and DHCP at the same time - the worst
+#       regression this port has had. Forcing goes through the PHY, not the switch.
+#
+#   BCM53134 (external, LAN5-8)
+#       In the LAN 5-8 DSA build (#48) the in-kernel b53 driver owns the chip
+#       and lan5..lan8 are DSA ports like lan1..lan4: they go the SF2 way above,
+#       and this script must not touch the chip over MDIO (b53 caches the
+#       pseudo-PHY page). Otherwise:
+#       In DUMB mode there are no per-port netdevs, only the "sw" trunk, so
+#       ethtool has nothing to talk to. The switch registers (link, speed and
+#       duplex summaries) go through the pseudo-PHY, mdio address 0x1e, the path
+#       /etc/init.d/bcm53134 uses. The PHYs of ports 0-3 answer on the bus
+#       themselves, at MDIO addresses 0-3 (test T-B0, 05.10: ID 0xae02:0x5350);
+#       their pages 0x10-0x14 cannot be reached through the pseudo-PHY (data
+#       sheet 4.6.4), and writing them only latched "Prohibit Access" (pseudo-PHY
+#       register 18 bit 0), so BMCR, ADVERTISE and 1000BASE-T control are read
+#       and written at the port's own address.
+#       Checked on 17.10 with a PC on socket 6 (port 2) of the WAN image, where
+#       the chip runs even though no traffic reaches Linux.
+#
+# Forcing a speed on the port you are managing the router through cuts you off,
+# so `set` arms a revert first and only `confirm` cancels it. Same pattern as the
+# rest of this port: make the change undo itself unless someone says otherwise.
+
+CONF_STATE=/tmp/ax6000-ports.revert
+CONF_PID=/tmp/ax6000-ports.revert.pid
+REVERT_DELAY=60
+# counters at the last "clear" (the Port Statistics page), one line per port
+STATS0=/tmp/ax6000-ports.stats0
+# BCM53134 MIB counters, read at most every MIB_AGE seconds: each one takes a few
+# MDIO transactions, and the page polls every 3 s
+MIB_CACHE=/tmp/ax6000-ports.mib
+MIB_AGE=9
+
+BUS=800c05c0.mdio--1
+PA=0x1e
+
+# --- SF2 side ------------------------------------------------------------------
+
+sf2_ports() {
+	local p
+	for p in lan1 lan2 lan3 lan4 lan5 lan6 lan7 lan8 wan; do
+		[ -e "/sys/class/net/$p" ] && echo "$p"
+	done
+}
+
+# Which socket on the case a given interface actually is.
+#
+# BOARD-SPECIFIC. On the Archer AX6000 v1 the SF2 port order runs backwards
+# relative to the printing on the case: DSA port@N is socket 4-N. All four were
+# measured 2026-08-24 by moving one cable and watching which interface got
+# carrier - exactly one lit each time and the previous one went dark, so every
+# reading is unambiguous.
+#
+# The DSA labels are NOT renamed to match: lan1..lan4 are already baked into
+# users' configs, board.d/02_network and the docs. The translation belongs in
+# the presentation layer, which is here.
+#
+# Anyone porting this to another board MUST re-measure. Do not assume the
+# reversal generalises - it is a property of this PCB, not of bcm_sf2.
+# The same reversal holds on the cascaded BCM53134: socket 8 is its port 0.
+# Measured 2026-08-24 - a cable in socket 7 lit LINK_STAT bit 1, and socket 8 was
+# then PREDICTED to light bit 0 and did (0x0120 -> 0x0122 -> 0x0121). Sockets 5
+# and 6 follow the confirmed rule rather than their own measurement.
+#
+# So it is a property of the board, not of either chip: both switches have their
+# sockets wired in reverse against the silicon port numbers. Worth knowing when
+# porting - and worth re-measuring, because the next board need not do this.
+#
+# Note the consequence: the interface named lan5 (53134 port 0) is physically
+# socket 8. The names are as reversed here as they are for lan1-4.
+socket_of() {
+	case "$1" in
+	lan1) echo 4 ;;
+	lan2) echo 3 ;;
+	lan3) echo 2 ;;
+	lan4) echo 1 ;;
+	lan5) echo 8 ;;
+	lan6) echo 7 ;;
+	lan7) echo 6 ;;
+	lan8) echo 5 ;;
+	wan)  echo WAN ;;
+	*)    echo "" ;;
+	esac
+}
+
+# Speeds the PHY says it can do. Parsed from ethtool rather than hardcoded: the
+# LAN ports do 10/100/1000 while the WAN PHY does 100/1000/2500, and a menu
+# offering a speed the port cannot reach is worse than no menu.
+sf2_supported() {
+	ethtool "$1" 2>/dev/null | awk '
+		/Supported link modes:/ { grab = 1 }
+		/Advertised link modes:/ { grab = 0 }
+		grab {
+			sub(/.*Supported link modes:/, "")
+			for (i = 1; i <= NF; i++)
+				if ($i ~ /baseT\/Full$/) {
+					sub(/baseT\/Full/, "", $i)
+					print $i
+				}
+		}' | sort -un | tr '\n' ' '
+}
+
+# Same for what the port currently advertises.
+sf2_advertised() {
+	ethtool "$1" 2>/dev/null | awk '
+		/Advertised link modes:/ { grab = 1 }
+		/Advertised pause frame use:/ { grab = 0 }
+		grab {
+			sub(/.*Advertised link modes:/, "")
+			for (i = 1; i <= NF; i++)
+				if ($i ~ /baseT\/Full$/) {
+					sub(/baseT\/Full/, "", $i)
+					print $i
+				}
+		}' | sort -un | tr '\n' ' '
+}
+
+# Half-duplex speeds, offered as 10MH/100MH the way the TL-SG108E lists them.
+# 1000BASE-T half duplex is left out on purpose: nothing uses it.
+sf2_supported_half() {
+	ethtool "$1" 2>/dev/null | awk '
+		/Supported link modes:/ { grab = 1 }
+		/Supported pause frame use:/ { grab = 0 }
+		grab {
+			sub(/.*Supported link modes:/, "")
+			for (i = 1; i <= NF; i++)
+				if ($i ~ /^(10|100)baseT\/Half$/) {
+					sub(/baseT\/Half/, "", $i)
+					print $i
+				}
+		}' | sort -un | tr '\n' ' '
+}
+
+# Flow control the link actually runs with: what autonegotiation resolved
+# ("RX/TX negotiated" in ethtool -a), or the forced setting when pause
+# autonegotiation is off. Empty when neither is known (no link, or a PHY that
+# does not report the partner's pause bits).
+sf2_flow_act() {
+	ethtool -a "$1" 2>/dev/null | awk '
+		/^Autonegotiate:/ { an = $2 }
+		/^RX:/ { rx = $2 }  /^TX:/ { tx = $2 }
+		/^RX negotiated:/ { nrx = $3 }  /^TX negotiated:/ { ntx = $3 }
+		END {
+			if (nrx != "" || ntx != "") { r = nrx; t = ntx }
+			else if (an == "off") { r = rx; t = tx }
+			else exit
+			if (r == "on" && t == "on") print "on"
+			else if (r == "on") print "rx"
+			else if (t == "on") print "tx"
+			else print "off"
+		}'
+}
+
+# What a port is used for: "wan" for the WAN port, otherwise the bridge it is a
+# member of (normally br-lan), or nothing when it belongs to no bridge. The 53134
+# ports all hang off the "sw" trunk, so they follow its bridge. The WAN is the
+# port the "wan" interface runs on: the 2.5G socket in the default build, a LAN
+# socket in the LAN 5-8 one (lan4) - possibly with a VLAN on top (lan4.10).
+port_role() {
+	local m d
+
+	d=$(uci -q get network.wan.device)
+	case "$1" in
+	wan) echo wan; return ;;
+	sw|rnr0) ;;	# the 53134 trunk: a VLAN on it is one socket, not all four
+	"${d%%.*}") echo wan; return ;;
+	esac
+	m=$(readlink "/sys/class/net/$1/master" 2>/dev/null)
+	echo "${m##*/}"
+}
+
+# Name of the PHY driver behind a port when it is a real chip driver, e.g.
+# "Broadcom BCM54991E (Blackfin 2.5G)" for the WAN; nothing for the switch's
+# own GPHYs, which run on "Generic PHY" (ethtool calls those "external" too, so
+# that word cannot tell them apart). A DSA port has no
+# /sys/class/net/<port>/phydev link, so the PHY is found by the address ethtool
+# reports (PHYAD 29 -> mdio device "...:1d"). Task #63.
+sf2_ext_phy() {
+	local a d n
+
+	a=$(ethtool "$1" 2>/dev/null | sed -n 's/.*PHYAD:[ \t]*\([0-9]*\).*/\1/p')
+	[ -n "$a" ] || return 0
+	for d in /sys/bus/mdio_bus/devices/*:$(printf '%02x' "$a"); do
+		[ -e "$d/driver" ] || continue
+		n=$(basename "$(readlink "$d/driver")")
+		[ "$n" = "Generic PHY" ] || echo "$n"
+		return 0
+	done
+}
+
+# A multi-gig port (the WAN: 100/1000/2500) is set by what it ADVERTISES, never
+# by forcing: 2.5GBASE-T and 1000BASE-T exist only with autonegotiation, so
+# `speed 2500 autoneg off` has nothing to force and would just drop the link.
+# The LAN ports keep the plain forcing that was verified on them.
+sf2_multigig() {
+	local s
+
+	for s in $(sf2_supported "$1"); do
+		[ "$s" -gt 1000 ] && return 0
+	done
+	return 1
+}
+
+# ethtool link-mode bits of the full-duplex BASE-T speeds -> mask for
+# `ethtool -s <port> advertise`. The mask replaces the whole advertised set, so
+# the pause bits (Pause 0x2000 + Asym_Pause 0x4000 = "Symmetric Receive-only",
+# what the WAN PHY advertises by default) are always put back in; without them
+# picking a speed silently dropped flow control from the advertisement.
+adv_mask() {
+	local m=0 s
+
+	for s in "$@"; do
+		case "$s" in
+		10)   m=$((m | 0x2)) ;;
+		100)  m=$((m | 0x8)) ;;
+		1000) m=$((m | 0x20)) ;;
+		2500) m=$((m | 0x800000000000)) ;;
+		esac
+	done
+	printf '0x%x' "$((m | 0x6000))"
+}
+
+# Two independent sources, deliberately kept apart (the TL-SG108E splits them the
+# same way and it is the right call):
+#
+#   config - what was ASKED for. ethtool reports the forced setting even with no
+#            cable in the socket: after `ethtool -s lan1 speed 100 autoneg off`
+#            it says "Speed: 100Mb/s" on a dead port. With autoneg on there is
+#            nothing to report but "auto".
+#   actual - what the link NEGOTIATED, from sysfs, and only meaningful while
+#            carrier is up (it reads -1 otherwise).
+#
+# Showing one number for both is how you end up staring at a port that says
+# "100 Mbit/s" while no traffic passes. Two columns make the disagreement
+# visible instead of hiding it.
+sf2_status() {
+	local p="$1" link speed duplex autoneg cfg_speed cfg_duplex ext adv sw
+
+	link=$(cat "/sys/class/net/$p/carrier" 2>/dev/null)
+	speed=$(cat "/sys/class/net/$p/speed" 2>/dev/null)
+	duplex=$(cat "/sys/class/net/$p/duplex" 2>/dev/null)
+	autoneg=$(ethtool "$p" 2>/dev/null |
+		sed -n 's/.*Auto-negotiation:[ \t]*\(on\|off\).*/\1/p' | head -n1)
+	# lan5..lan8 as netdevs = the DSA build: BCM53134 ports, their PHYs are the
+	# switch's own (not a chip behind the SerDes)
+	case "$p" in
+	lan[5-8]) sw=bcm53134; ext="" ;;
+	*)        sw=sf2; ext=$(sf2_ext_phy "$p") ;;
+	esac
+
+	if sf2_multigig "$p"; then
+		# autoneg stays on here, so what was asked for is the advertised set:
+		# all of it = auto, otherwise its fastest speed
+		adv=$(sf2_advertised "$p")
+		if [ "$adv" = "$(sf2_supported "$p")" ]; then
+			cfg_speed=auto
+		else
+			cfg_speed=$(echo $adv | awk '{ print $NF }')
+		fi
+		cfg_duplex=""
+	elif [ "$autoneg" = "off" ]; then
+		cfg_speed=$(ethtool "$p" 2>/dev/null |
+			sed -n 's/.*Speed:[ \t]*\([0-9]*\)Mb\/s.*/\1/p' | head -n1)
+		cfg_duplex=$(ethtool "$p" 2>/dev/null |
+			sed -n 's/.*Duplex:[ \t]*\(Full\|Half\).*/\1/p' | head -n1 |
+			tr 'A-Z' 'a-z')
+	else
+		cfg_speed=auto
+		cfg_duplex=""
+	fi
+
+	# A down port reports speed -1; publishing that as a number would put
+	# "-1 Mbit/s" in the table.
+	[ "$link" = 1 ] || { speed=""; duplex=""; }
+	[ "$speed" = "-1" ] && speed=""
+
+	# Counters, in the same four categories the TL-SG108E reports. They come
+	# from the netdev, so they exist only for ports that have one - the 53134
+	# ports do not, and get nothing rather than a fabricated zero. Shown since
+	# the last "clear" (the netdev's own counters cannot be reset); a counter
+	# that went backwards - driver reload - falls back to the raw value.
+	local S="/sys/class/net/$p/statistics" rg rb tg tb rB tB b
+	rg=$(cat "$S/rx_packets" 2>/dev/null || echo 0)
+	rb=$(cat "$S/rx_errors"  2>/dev/null || echo 0)
+	tg=$(cat "$S/tx_packets" 2>/dev/null || echo 0)
+	tb=$(cat "$S/tx_errors"  2>/dev/null || echo 0)
+	rB=$(cat "$S/rx_bytes"   2>/dev/null || echo 0)
+	tB=$(cat "$S/tx_bytes"   2>/dev/null || echo 0)
+	b=$(grep "^$p " "$STATS0" 2>/dev/null)
+	if [ -n "$b" ]; then
+		set -- $b
+		[ "$rg" -ge "$2" ] && [ "$tg" -ge "$4" ] && [ "$rB" -ge "$6" ] && [ "$tB" -ge "$7" ] && {
+			rg=$((rg - $2)); rb=$((rb - $3)); tg=$((tg - $4)); tb=$((tb - $5))
+			rB=$((rB - $6)); tB=$((tB - $7))
+		}
+	fi
+
+	printf '{"name":"%s","socket":"%s","switch":"%s","role":"%s","ext_phy":"%s","link":%s,"speed":"%s","duplex":"%s","cfg_speed":"%s","cfg_duplex":"%s","autoneg":"%s","flow":"%s","flow_act":"%s","admin":"%s","supported":"%s","supported_half":"%s","multigig":%s,"datapath":true,"stats":{"rx_good":%s,"rx_bad":%s,"tx_good":%s,"tx_bad":%s,"rx_bytes":%s,"tx_bytes":%s}}' \
+		"$p" "$(socket_of "$p")" "$sw" "$(port_role "$p")" "$ext" "$([ "$link" = 1 ] && echo true || echo false)" \
+		"$speed" "$duplex" "$cfg_speed" "$cfg_duplex" \
+		"${autoneg:-unknown}" "$(sf2_flow "$p")" "$([ "$link" = 1 ] && sf2_flow_act "$p")" "$(sf2_admin "$p")" \
+		"$(sf2_supported "$p")" "$(sf2_multigig "$p" || sf2_supported_half "$p")" \
+		"$(sf2_multigig "$p" && echo true || echo false)" \
+		"$rg" "$rb" "$tg" "$tb" "$rB" "$tB"
+}
+
+# Remember the counters as they are now; status shows them relative to this.
+sf2_clear() {
+	local p S
+
+	for p in $(sf2_ports); do
+		S="/sys/class/net/$p/statistics"
+		printf '%s %s %s %s %s %s %s\n' "$p" \
+			"$(cat "$S/rx_packets" 2>/dev/null || echo 0)" "$(cat "$S/rx_errors" 2>/dev/null || echo 0)" \
+			"$(cat "$S/tx_packets" 2>/dev/null || echo 0)" "$(cat "$S/tx_errors" 2>/dev/null || echo 0)" \
+			"$(cat "$S/rx_bytes" 2>/dev/null || echo 0)" "$(cat "$S/tx_bytes" 2>/dev/null || echo 0)"
+	done > "$STATS0"
+	if ext_present; then
+		rm -f "$MIB_CACHE"
+		ext_mib_read | cut -d' ' -f1-7 >> "$STATS0"
+	fi
+}
+
+sf2_set() {
+	local p="$1" speed="$2" duplex="${3:-full}"
+
+	if sf2_multigig "$p"; then
+		if [ "$speed" = "auto" ]; then
+			ethtool -s "$p" autoneg on advertise "$(adv_mask $(sf2_supported "$p"))"
+		else
+			ethtool -s "$p" autoneg on advertise "$(adv_mask "$speed")"
+		fi
+		return
+	fi
+
+	if [ "$speed" = "auto" ]; then
+		ethtool -s "$p" autoneg on
+	else
+		ethtool -s "$p" speed "$speed" duplex "$duplex" autoneg off
+	fi
+}
+
+# 802.3x pause. Read as three fields the way ethtool reports them; "auto" here
+# means the pause settings are negotiated with the link partner.
+sf2_flow() {
+	local p="$1" an rx tx
+
+	an=$(ethtool -a "$p" 2>/dev/null | sed -n 's/^Autonegotiate:[ \t]*//p')
+	rx=$(ethtool -a "$p" 2>/dev/null | sed -n 's/^RX:[ \t]*//p')
+	tx=$(ethtool -a "$p" 2>/dev/null | sed -n 's/^TX:[ \t]*//p')
+
+	if [ "$rx" = "on" ] || [ "$tx" = "on" ]; then
+		echo on
+	elif [ "$an" = "on" ]; then
+		echo auto
+	else
+		echo off
+	fi
+}
+
+sf2_flow_set() {
+	local p="$1" want="$2"
+
+	case "$want" in
+	on)   ethtool -A "$p" autoneg off rx on tx on ;;
+	off)  ethtool -A "$p" autoneg off rx off tx off ;;
+	# Turning autoneg back on is NOT enough on its own: ethtool leaves the
+	# current rx/tx values in place until the link renegotiates, so a port
+	# with no cable keeps reporting pause on. Clear them explicitly - found
+	# the hard way, 2026-08-24.
+	auto) ethtool -A "$p" autoneg on rx off tx off ;;
+	*)    return 1 ;;
+	esac
+}
+
+# Administrative state, as opposed to whether a cable happens to be in. Bit 0 of
+# the netdev flags is IFF_UP.
+sf2_admin() {
+	local f
+	f=$(cat "/sys/class/net/$1/flags" 2>/dev/null)
+	[ $(( ${f:-0} & 1 )) = 1 ] && echo up || echo down
+}
+
+# --- BCM53134 side --------------------------------------------------------------
+
+_m() { mdio "$BUS" "$PA" "$@" 2>/dev/null; }
+
+_w() {
+	_m 0x10 "$(printf 0x%04x $((($1 << 8) | 1)))" >/dev/null 2>&1
+	_m 0x18 "$(printf 0x%04x $(($3 & 0xffff)))" >/dev/null 2>&1
+	_m 0x11 "$(printf 0x%04x $((($2 << 8) | 1)))" >/dev/null 2>&1
+}
+
+_r() {
+	_m 0x10 "$(printf 0x%04x $((($1 << 8) | 1)))" >/dev/null 2>&1
+	_m 0x11 "$(printf 0x%04x $((($2 << 8) | 2)))" >/dev/null 2>&1
+	_m 0x18
+}
+
+# 32-bit read: trigger, then DATA0 (low half) and DATA1 (high half). Mirrors the
+# _w32 write helper in /etc/init.d/bcm53134. Needed because the port speed
+# summary is 32 bits wide on a gigabit part.
+_r32() {
+	local lo hi
+	_m 0x10 "$(printf 0x%04x $((($1 << 8) | 1)))" >/dev/null 2>&1
+	_m 0x11 "$(printf 0x%04x $((($2 << 8) | 2)))" >/dev/null 2>&1
+	lo=$(_m 0x18)
+	hi=$(_m 0x19)
+	printf '%d' $(( (${hi:-0} << 16) | ${lo:-0} ))
+}
+
+# 64-bit read, for the octet counters: the same trigger, then all four DATA registers.
+_r64() {
+	local a b c d
+	_m 0x10 "$(printf 0x%04x $((($1 << 8) | 1)))" >/dev/null 2>&1
+	_m 0x11 "$(printf 0x%04x $((($2 << 8) | 2)))" >/dev/null 2>&1
+	a=$(_m 0x18); b=$(_m 0x19); c=$(_m 0x1a); d=$(_m 0x1b)
+	printf '%d' $(( (${d:-0} << 48) | (${c:-0} << 32) | (${b:-0} << 16) | ${a:-0} ))
+}
+
+# The PHY of 53134 port N, at MDIO address N (clause 22)
+_pr() { mdio "$BUS" "$1" "$2" 2>/dev/null; }
+_pw() { mdio "$BUS" "$1" "$2" "$(printf 0x%04x $(($3 & 0xffff)))" >/dev/null 2>&1; }
+
+# Is the external switch chip there?
+#
+# Ask the chip, not the network stack. The first version of this tested for
+# /sys/class/net/sw and was wrong: "sw" is the DATA path (SF2 port 7 wired to the
+# RGMII trunk), and in the WAN build port 7 carries the serdes instead, so the
+# trunk does not exist. The chip is still sitting on the mdio bus and answering -
+# verified 2026-08-24, DEVICE_ID reads 0x5075 on an image with no "sw" at all.
+#
+# So configuration and status work regardless of whether traffic can flow. That
+# distinction matters: without it the panel silently hides four ports that are
+# perfectly readable.
+ext_present() {
+	ext_kernel_owned && return 1
+	[ "$(_r 0x02 0x30)" = "0x5075" ]
+}
+
+# The DSA build: b53 is bound to the chip (mdio device ...:1e).
+ext_kernel_owned() {
+	ls /sys/bus/mdio_bus/drivers/bcm53xx 2>/dev/null | grep -q ':1e$'
+}
+
+# Can traffic actually reach LAN5-8? Separate question from the above, and the
+# honest answer is "only when a trunk exists": "sw" on SF2 port 7 in the LAN 5-8
+# build, or "rnr0" through the Runner while the bcm4908-rdp driver runs.
+ext_trunk() {
+	local t
+
+	for t in rnr0 sw; do
+		[ -e "/sys/class/net/$t" ] && { echo "$t"; return 0; }
+	done
+	return 1
+}
+
+ext_datapath() { ext_trunk >/dev/null; }
+
+# Which build this is, from what the running system has and not from a version
+# string, so a module loaded by hand counts too:
+#
+#   runner      2.5G WAN and LAN1-8 together, LAN5-8 through the Runner (rnr0)
+#   runner-off  the image has the Runner, but the driver is not running
+#   wan         2.5G WAN + LAN1-4; LAN5-8 have no way to the CPU
+#   lan58       LAN5-8 on SF2 port 7 as the "sw" trunk; WAN on a LAN socket
+#   lan58dsa    the same with lan5..lan8 as DSA ports (b53)
+build_kind() {
+	if ext_kernel_owned; then
+		echo lan58dsa
+	elif [ -e /sys/class/net/rnr0 ]; then
+		echo runner
+	elif [ -e /sys/class/net/sw ]; then
+		echo lan58
+	elif ls -d /proc/device-tree/runner@* >/dev/null 2>&1; then
+		echo runner-off
+	else
+		echo wan
+	fi
+}
+
+# IEEE 802.3 clause 22: BMCR (0) bit12 = AN enable, bit9 = AN restart, bit11 =
+# power down, bit13/bit6 = speed (00=10, 01=100, 10=1000), bit8 = full duplex;
+# ADVERTISE (4) bits 5-8 = 10/100 half/full; 1000BASE-T control (9) bits 8-9 =
+# 1000 half/full.
+#
+# 10 and 100 are forced (autonegotiation off), as `ethtool ... autoneg off` does
+# on the SF2 side. 1000BASE-T has no forced mode - it needs autonegotiation for
+# master/slave and training - so "1000" keeps it on and advertises 1000 alone,
+# as the SF2 side does with `autoneg on advertise` (forcing 0x0140 dropped the
+# link). "auto" advertises everything again. Power down (bit 11, the init
+# script's "enabled 0") is kept as it is.
+ADV_10_100=0x01e0
+CTRL_1000=0x0300
+
+ext_set() {
+	local dev="$1" speed="$2" duplex="${3:-full}" bmcr adv ctl pd
+	bmcr=$(_pr "$dev" 0x00); adv=$(_pr "$dev" 0x04); ctl=$(_pr "$dev" 0x09)
+	[ -n "$bmcr" ] && [ -n "$adv" ] && [ -n "$ctl" ] || return 1
+	pd=$(( bmcr & 0x0800 ))
+	case "$speed/$duplex" in
+	auto/*)
+		_pw "$dev" 0x04 $(( adv | ADV_10_100 ))
+		_pw "$dev" 0x09 $(( ctl | CTRL_1000 ))
+		_pw "$dev" 0x00 $(( 0x1200 | pd )) ;;
+	1000/full)
+		_pw "$dev" 0x04 $(( adv & ~ADV_10_100 ))
+		_pw "$dev" 0x09 $(( (ctl & ~CTRL_1000) | 0x0200 ))
+		_pw "$dev" 0x00 $(( 0x1200 | pd )) ;;
+	100/full) _pw "$dev" 0x00 $(( 0x2100 | pd )) ;;
+	100/half) _pw "$dev" 0x00 $(( 0x2000 | pd )) ;;
+	10/full)  _pw "$dev" 0x00 $(( 0x0100 | pd )) ;;
+	10/half)  _pw "$dev" 0x00 $(( 0x0000 | pd )) ;;
+	*) return 1 ;;
+	esac
+}
+
+# The setting that puts port N back as it is now, for the revert
+ext_undo() {
+	local dev="$1" bmcr adv ctl
+	bmcr=$(_pr "$dev" 0x00); adv=$(_pr "$dev" 0x04); ctl=$(_pr "$dev" 0x09)
+	[ -n "$bmcr" ] || return 1
+	if [ $(( bmcr & 0x1000 )) != 0 ]; then
+		if [ $(( adv & ADV_10_100 )) = 0 ]; then echo "1000 full"; else echo "auto"; fi
+	else
+		case $(( ((bmcr >> 6) & 1) * 2 + ((bmcr >> 13) & 1) )) in
+		0) printf '10 ' ;; *) printf '100 ' ;;
+		esac
+		[ $(( bmcr & 0x0100 )) != 0 ] && echo full || echo half
+	fi
+}
+
+# Status page registers, taken from the in-kernel driver for this chip family
+# (drivers/net/dsa/b53/b53_regs.h) rather than invented:
+#
+#   page 0x01 (B53_STAT_PAGE)
+#     0x00  B53_LINK_STAT       16 bit, one bit per port
+#     0x04  B53_SPEED_STAT      32 bit on a gigabit part, TWO bits per port:
+#                               (reg >> 2*port) & 3  ->  0=10M, 1=100M, 2=1000M
+#     0x08  B53_DUPLEX_STAT_GE  16 bit, one bit per port, set = full duplex
+#
+# The datasheet (53134S-DS109) confirms the access mechanics used here - pseudo-
+# PHY paging, page 0x10 being port 0's PHY - but does not carry the page register
+# map itself, which is why the offsets come from the driver.
+STAT_PAGE=0x01
+
+ext_status() {
+	local dev="$1" name="$2" lnk spd dup link speed duplex
+
+	lnk=$(_r "$STAT_PAGE" 0x00)
+	spd=$(_r32 "$STAT_PAGE" 0x04)
+	dup=$(_r "$STAT_PAGE" 0x08)
+
+	link=$(( (${lnk:-0} >> dev) & 1 ))
+	speed=""
+	duplex=""
+
+	if [ "$link" = 1 ]; then
+		case $(( (${spd:-0} >> (2 * dev)) & 3 )) in
+		0) speed=10 ;;
+		1) speed=100 ;;
+		2) speed=1000 ;;
+		esac
+		[ $(( (${dup:-0} >> dev) & 1 )) = 1 ] && duplex=full || duplex=half
+	fi
+
+	# Config comes from the port's own PHY (MDIO address N) - the very registers
+	# `set` writes, so the panel reports what was actually asked for rather than
+	# what we assume was asked for.
+	local bmcr adv autoneg cfg_speed cfg_duplex
+	bmcr=$(_pr "$dev" 0x00)
+	bmcr=${bmcr:-0}
+	adv=$(_pr "$dev" 0x04)
+	adv=${adv:-0x01e0}
+
+	if [ $(( (bmcr & 0x1000) != 0 )) = 1 ]; then
+		autoneg=on
+		if [ $(( adv & ADV_10_100 )) = 0 ]; then
+			cfg_speed=1000
+			cfg_duplex=full
+		else
+			cfg_speed=auto
+			cfg_duplex=""
+		fi
+	else
+		autoneg=off
+		case $(( ((bmcr >> 6) & 1) * 2 + ((bmcr >> 13) & 1) )) in
+		0) cfg_speed=10 ;;
+		1) cfg_speed=100 ;;
+		2) cfg_speed=1000 ;;
+		*) cfg_speed="" ;;
+		esac
+		[ $(( (bmcr & 0x0100) != 0 )) = 1 ] && cfg_duplex=full || cfg_duplex=half
+	fi
+
+	printf '{"name":"%s","socket":"%s","switch":"bcm53134","role":"%s","dev":%s,"link":%s,"speed":"%s","duplex":"%s","cfg_speed":"%s","cfg_duplex":"%s","autoneg":"%s","supported":"10 100 1000 ","supported_half":"10 100 ","multigig":false,"datapath":%s,"stats":%s}' \
+		"$name" "$(socket_of "$name")" "$(ext_datapath && port_role "$(ext_trunk)")" "$dev" \
+		"$([ "$link" = 1 ] && echo true || echo false)" \
+		"$speed" "$duplex" "$cfg_speed" "$cfg_duplex" "$autoneg" \
+		"$(ext_datapath && echo true || echo false)" "$(ext_stats "$name")"
+}
+
+# Per-port counters from the chip: its MIB, page 0x20 + port, offsets as in b53_mibs
+# (drivers/net/dsa/b53/b53_common.c). One line per port, the order of the STATS0 file.
+# Good = unicast + multicast + broadcast. Bad on RX = FCS + alignment errors, on TX =
+# dropped by the chip. They count on the chip, so they work in every build, even where
+# no traffic reaches Linux.
+ext_mib_read() {
+	local d n P rg rb tg tb rB tB
+
+	n=5
+	for d in 0 1 2 3; do
+		P=$((0x20 + d))
+		rg=$(( $(_r32 $P 0x94) + $(_r32 $P 0x98) + $(_r32 $P 0x9c) ))
+		rb=$(( $(_r32 $P 0x84) + $(_r32 $P 0x80) ))
+		tg=$(( $(_r32 $P 0x18) + $(_r32 $P 0x14) + $(_r32 $P 0x10) ))
+		tb=$(_r32 $P 0x08)
+		rB=$(_r64 $P 0x50)
+		tB=$(_r64 $P 0x00)
+		echo "lan$n $rg $rb $tg $tb $rB $tB"
+		n=$((n + 1))
+	done
+}
+
+ext_mib_refresh() {
+	local now then
+
+	now=$(cut -d. -f1 /proc/uptime)
+	then=$(sed -n 1p "$MIB_CACHE" 2>/dev/null)
+	[ -n "$then" ] && [ $((now - then)) -lt "$MIB_AGE" ] && return 0
+	{ echo "$now"; ext_mib_read; } > "$MIB_CACHE.new" && mv "$MIB_CACHE.new" "$MIB_CACHE"
+}
+
+# The same JSON object sf2_status gives, relative to the last "clear". A counter
+# that went backwards (the chip was reset) falls back to the raw value.
+ext_stats() {
+	local line b rg rb tg tb rB tB
+
+	line=$(grep "^$1 " "$MIB_CACHE" 2>/dev/null)
+	[ -n "$line" ] || { echo null; return 0; }
+	set -- $line
+	rg=$2; rb=$3; tg=$4; tb=$5; rB=$6; tB=$7
+	b=$(grep "^$1 " "$STATS0" 2>/dev/null)
+	if [ -n "$b" ]; then
+		set -- $b
+		[ "$rg" -ge "$2" ] && [ "$tg" -ge "$4" ] && [ "$rB" -ge "$6" ] && [ "$tB" -ge "$7" ] && {
+			rg=$((rg - $2)); rb=$((rb - $3)); tg=$((tg - $4)); tb=$((tb - $5))
+			rB=$((rB - $6)); tB=$((tB - $7))
+		}
+	fi
+	printf '{"rx_good":%s,"rx_bad":%s,"tx_good":%s,"tx_bad":%s,"rx_bytes":%s,"tx_bytes":%s}' \
+		"$rg" "$rb" "$tg" "$tb" "$rB" "$tB"
+}
+
+# Which devices sit behind which socket: the chip's address table, read with the ARL
+# search of arl_ops_95 (drivers/net/dsa/b53): page 0x05, 0x50 = control (bit 7 start and
+# busy, bit 0 a result is ready), results at 0x60 (MAC + VID) and 0x68 (port, bit 16
+# valid). The uplink's entries (port 8) are the router's side and are left out. Names
+# come from the DHCP leases. Read at most every ARL_AGE seconds.
+ARL_CACHE=/tmp/ax6000-ports.arl
+ARL_AGE=14
+
+ext_arl_read() {
+	local n c a h i v f0 f1 f p mac ip name first=1 seen=" "
+
+	_m 0x10 "$(printf 0x%04x $(((0x05 << 8) | 1)))" >/dev/null 2>&1
+	_m 0x18 0x0080 >/dev/null 2>&1
+	_m 0x11 "$(printf 0x%04x $(((0x50 << 8) | 1)))" >/dev/null 2>&1
+	printf '{"devices":['
+	n=0
+	while [ "$n" -lt 256 ]; do
+		n=$((n + 1))
+		_m 0x11 "$(printf 0x%04x $(((0x50 << 8) | 2)))" >/dev/null 2>&1
+		c=$(_m 0x18)
+		[ $(( ${c:-0} & 0x80 )) = 0 ] && break
+		[ $(( c & 1 )) = 1 ] || continue
+		_m 0x11 "$(printf 0x%04x $(((0x60 << 8) | 2)))" >/dev/null 2>&1
+		a=$(_m 0x18); h=$(_m 0x19); i=$(_m 0x1a); v=$(_m 0x1b)
+		_m 0x11 "$(printf 0x%04x $(((0x68 << 8) | 2)))" >/dev/null 2>&1
+		f0=$(_m 0x18); f1=$(_m 0x19)
+		f=$(( (${f1:-0} << 16) | ${f0:-0} ))
+		[ $(( f & 0x10000 )) != 0 ] || continue
+		p=$(( f & 0x1ff ))
+		[ "$p" -le 3 ] || continue
+		mac=$(printf '%02x:%02x:%02x:%02x:%02x:%02x' $(( (${i:-0} >> 8) & 255 )) $(( ${i:-0} & 255 )) \
+			$(( (${h:-0} >> 8) & 255 )) $(( ${h:-0} & 255 )) $(( (${a:-0} >> 8) & 255 )) $(( ${a:-0} & 255 )))
+		v=$(( ${v:-0} & 0xfff ))
+		# with VLANs off the chip keeps one entry per MAC at VID 0; list each pair once
+		case "$seen" in *" $p/$mac/$v "*) continue ;; esac
+		seen="$seen$p/$mac/$v "
+		ip=$(awk -v m="$mac" '$2 == m { print $3; exit }' /tmp/dhcp.leases 2>/dev/null)
+		name=$(awk -v m="$mac" '$2 == m { print $4; exit }' /tmp/dhcp.leases 2>/dev/null)
+		[ "$name" = "*" ] && name=""
+		[ "$first" = 1 ] || printf ','
+		first=0
+		printf '{"socket":"%s","port":"lan%s","mac":"%s","vid":%s,"ip":"%s","name":"%s"}' \
+			"$(socket_of "lan$((p + 5))")" "$((p + 5))" "$mac" "$v" "$ip" "$name"
+	done
+	printf ']}\n'
+}
+
+ext_arl() {
+	local now then
+
+	now=$(cut -d. -f1 /proc/uptime)
+	then=$(sed -n 1p "$ARL_CACHE" 2>/dev/null)
+	if [ -z "$then" ] || [ $((now - then)) -ge "$ARL_AGE" ]; then
+		{ echo "$now"; ext_arl_read; } > "$ARL_CACHE.new" && mv "$ARL_CACHE.new" "$ARL_CACHE"
+	fi
+	sed -n 2p "$ARL_CACHE"
+}
+
+# --- cable test ------------------------------------------------------------------
+#
+# EXPERIMENTAL, not proven yet: the results still need testing with new cables of known
+# length (docs/BCM53134-DATASHEET-VS-PORT.md).
+#
+# Each PHY can test its pairs. Sockets 1-8 go through the expansion registers, the way
+# drivers/net/phy/bcm-phy-lib.c does it for other Broadcom PHYs; the "Generic PHY" driver
+# of these ports has no cable test to call. The WAN PHY has its own wan_cable_test (patch
+# 773), which takes up to 20 s. The test breaks the link, so it runs in the background,
+# started by `cable <port>`, and `cable-result` tells when it is done.
+CABLE_RESULT=/tmp/ax6000-ports.cable
+CABLE_PID=/tmp/ax6000-ports.cable.pid
+
+_exp_w() { _pw "$1" 0x17 $((0x0f00 + $2)); _pw "$1" 0x15 "$3"; }
+_exp_r() { _pw "$1" 0x17 $((0x0f00 + $2)); _pr "$1" 0x15; }
+
+# The MDIO address of a socket's PHY. A port with no netdev is a BCM53134 one.
+cable_addr() {
+	if [ -e "/sys/class/net/$1" ]; then
+		ethtool "$1" 2>/dev/null | sed -n 's/.*PHYAD:[ \t]*\([0-9]*\).*/\1/p'
+		return 0
+	fi
+	case "$1" in
+	lan5|lan6|lan7|lan8) ext_present && echo $(( ${1#lan} - 5 )) ;;
+	esac
+}
+
+cable_pair() {
+	local st cm=$(( $3 ))
+
+	case $(( $2 )) in
+	1) st=ok ;;
+	2) st=open ;;
+	3) st=short ;;
+	4) st=cross ;;
+	*) st=none ;;
+	esac
+	[ "$cm" -eq 65535 ] && cm=-1
+	printf '{"pair":"%s","status":"%s","cm":%s}' "$1" "$st" "$cm"
+}
+
+# What the test changes comes back also when it is killed, or the socket would stay silent
+cable_restore() {
+	[ -n "$CABLE_ADDR" ] || return 0
+	_pw "$CABLE_ADDR" 0x09 "$CABLE_CTL"
+	_pw "$CABLE_ADDR" 0x04 "$CABLE_ADV"
+	if [ $(( CABLE_BMCR & 0x1000 )) -ne 0 ]; then
+		_pw "$CABLE_ADDR" 0x00 $(( CABLE_BMCR | 0x0200 ))
+	else
+		_pw "$CABLE_ADDR" 0x00 "$CABLE_BMCR"
+	fi
+	_pw "$CABLE_ADDR" 0x17 0
+	CABLE_ADDR=""
+}
+
+cable_phy() {
+	local a="$1" s link v i=0 f la lb lc ld
+
+	CABLE_BMCR=$(_pr "$a" 0x00); CABLE_ADV=$(_pr "$a" 0x04); CABLE_CTL=$(_pr "$a" 0x09)
+	if [ -z "$CABLE_BMCR" ] || [ -z "$CABLE_ADV" ] || [ -z "$CABLE_CTL" ]; then
+		printf '"error":"no PHY answers"'
+		return 0
+	fi
+	if [ $(( CABLE_BMCR & 0x0800 )) -ne 0 ]; then
+		printf '"error":"the socket is switched off"'
+		return 0
+	fi
+	# BMSR latches a lost link: the second read is the state now
+	_pr "$a" 0x01 >/dev/null
+	s=$(_pr "$a" 0x01)
+	link=$(( (${s:-0} >> 2) & 1 ))
+
+	CABLE_ADDR=$a
+	trap 'cable_restore; exit 1' INT TERM
+	# autonegotiation on with nothing advertised, then RUN + BREAK_LINK with lengths in cm
+	_pw "$a" 0x00 0x1000
+	_pw "$a" 0x04 0x0001
+	_pw "$a" 0x09 0x0000
+	v=$(_exp_r "$a" 0xc0)
+	_exp_w "$a" 0xc0 $(( (${v:-0} & ~0x2400) | 0x9000 ))
+	while [ "$i" -lt 20 ]; do
+		sleep 1
+		v=$(_exp_r "$a" 0xc0)
+		[ $(( ${v:-0} & 0x0800 )) -eq 0 ] && break
+		i=$((i + 1))
+	done
+	f=$(_exp_r "$a" 0xc1)
+	la=$(_exp_r "$a" 0xc2); lb=$(_exp_r "$a" 0xc3); lc=$(_exp_r "$a" 0xc4); ld=$(_exp_r "$a" 0xc5)
+	cable_restore
+	trap - INT TERM
+
+	if [ "$i" -ge 20 ]; then
+		printf '"error":"the test gave no result in time"'
+		return 0
+	fi
+	f=$(( ${f:-0} ))
+	printf '"link":%s,"pairs":[' "$link"
+	cable_pair A $(( (f >> 12) & 15 )) "${la:-65535}"; printf ','
+	cable_pair B $(( (f >> 8) & 15 )) "${lb:-65535}"; printf ','
+	cable_pair C $(( (f >> 4) & 15 )) "${lc:-65535}"; printf ','
+	cable_pair D $(( f & 15 )) "${ld:-65535}"
+	printf ']'
+}
+
+cable_wan() {
+	local f
+
+	f=$(ls /sys/bus/mdio_bus/devices/*/wan_cable_test 2>/dev/null | head -n1)
+	if [ -z "$f" ]; then
+		printf '"error":"this WAN PHY has no cable test"'
+		return 0
+	fi
+	if ! echo 1 > "$f" 2>/dev/null; then
+		printf '"error":"the WAN PHY refused the test"'
+		return 0
+	fi
+	awk '
+	/^[A-D]: / {
+		p = substr($0, 1, 1); s = substr($0, 4); i = index(s, ", ")
+		w = substr(s, 1, i - 1); l = substr(s, i + 2)
+		st = "none"
+		if (w == "ok") st = "ok"
+		else if (w == "open") st = "open"
+		else if (w ~ /within/) st = "short"
+		else if (w ~ /another/) st = "cross"
+		cm = -1
+		if (l ~ / m$/) { split(l, n, "[. ]"); cm = n[1] * 100 + n[2] }
+		out = out (out == "" ? "" : ",") sprintf("{\"pair\":\"%s\",\"status\":\"%s\",\"cm\":%d}", p, st, cm)
+	}
+	/link was up/ { up = 1 }
+	END { printf "\"link\":%d,\"pairs\":[%s]", up, out }' "$f"
+}
+
+cable_run() {
+	local port="$1" sock a
+
+	sock=$(socket_of "$port")
+	printf '{"port":"%s","socket":"%s",' "$port" "$sock"
+	if [ "$sock" = WAN ]; then
+		cable_wan
+	else
+		a=$(cable_addr "$port")
+		if [ -n "$a" ]; then
+			cable_phy "$a"
+		else
+			printf '"error":"this port has no PHY here"'
+		fi
+	fi
+	printf '}\n'
+}
+
+# --- revert plumbing -----------------------------------------------------------
+
+# The state file stores the port plus a complete UNDO COMMAND, rather than a
+# fixed set of fields.
+#
+# The first version stored speed/duplex/autoneg positionally and it bit twice:
+# an empty field collapsed under `read` and shifted every later column, and the
+# scheme only ever knew how to undo one kind of change. Now that admin state and
+# flow control are settable too, "remember the command that puts it back" is both
+# simpler and impossible to misalign.
+#
+# One timer covers every change not confirmed yet: each new change restarts the
+# countdown and adds its undo line, so an Apply on several ports at once (the
+# page's multi-select) reverts all of them.
+arm_revert() {
+	local p="$1"
+	shift
+
+	cancel_revert
+	printf '%s %s\n' "$p" "$*" >> "$CONF_STATE"
+
+	(
+		sleep "$REVERT_DELAY"
+		[ -f "$CONF_STATE" ] || exit 0
+		"$0" revert
+	) >/dev/null 2>&1 &
+	echo $! > "$CONF_PID"
+}
+
+cancel_revert() {
+	[ -f "$CONF_PID" ] && kill "$(cat "$CONF_PID")" 2>/dev/null
+	rm -f "$CONF_PID"
+}
+
+do_revert() {
+	local p undo
+
+	[ -f "$CONF_STATE" ] || return 0
+	# last change first, so a port changed twice ends where it started
+	sed '1!G;h;$!d' "$CONF_STATE" > "$CONF_STATE.run"
+	rm -f "$CONF_STATE"
+
+	# Deliberately NOT cancel_revert: the pid file holds this very process. The
+	# shell tail-calls the last command of the background subshell, so the
+	# subshell's pid IS the running `ax6000-ports revert`, and killing it here
+	# aborts the revert halfway - after the state file is gone but before ethtool
+	# is touched. That was the second bug the hardware test caught: the port
+	# stayed forced and nothing was logged. Drop the file, never signal it.
+	rm -f "$CONF_PID"
+
+	while read -r p undo; do
+		[ -n "$undo" ] && eval "$undo"
+		logger -t ax6000-ports "reverted $p (not confirmed within ${REVERT_DELAY}s)"
+	done < "$CONF_STATE.run"
+	rm -f "$CONF_STATE.run"
+}
+
+# --- commands ------------------------------------------------------------------
+
+case "$1" in
+status)
+	printf '{"ports":['
+	first=1
+	for p in $(sf2_ports); do
+		[ "$first" = 1 ] || printf ','
+		first=0
+		sf2_status "$p"
+	done
+	if ext_present; then
+		ext_mib_refresh
+		n=5
+		for d in 0 1 2 3; do
+			printf ','
+			ext_status "$d" "lan$n"
+			n=$((n + 1))
+		done
+	fi
+	# ports with a change waiting for "confirm" (space separated)
+	printf '],"pending":"%s","revert_seconds":%s,"build":"%s","trunk":"%s"}\n' \
+		"$([ -f "$CONF_STATE" ] && cut -d' ' -f1 "$CONF_STATE" | sort -u | tr '\n' ' ')" "$REVERT_DELAY" \
+		"$(build_kind)" "$(ext_trunk)"
+	;;
+arl)
+	# devices seen behind the BCM53134 sockets
+	if ext_present; then ext_arl; else echo '{"devices":[]}'; fi
+	;;
+cable)
+	# cable <port>: start the test; the link on that socket drops while it runs
+	port="$2"
+	if [ -z "$(socket_of "$port")" ]; then
+		echo '{"error":"unknown port"}'
+		exit 0
+	fi
+	if [ -f "$CABLE_PID" ] && kill -0 "$(cat "$CABLE_PID")" 2>/dev/null; then
+		echo '{"error":"a test is already running"}'
+		exit 0
+	fi
+	printf '{"running":true,"port":"%s"}\n' "$port" > "$CABLE_RESULT"
+	logger -t ax6000-ports "cable test on $port"
+	(
+		cable_run "$port" > "$CABLE_RESULT.new"
+		mv "$CABLE_RESULT.new" "$CABLE_RESULT"
+	) >/dev/null 2>&1 </dev/null &
+	echo $! > "$CABLE_PID"
+	echo '{"started":true}'
+	;;
+cable-result)
+	cat "$CABLE_RESULT" 2>/dev/null || echo '{"error":"no test yet"}'
+	;;
+clear)
+	# Port Statistics "Clear": counters restart from zero on the page
+	sf2_clear
+	logger -t ax6000-ports "port statistics cleared"
+	;;
+set)
+	# set <port> <auto|10|100|1000|2500> [half|full]
+	port="$2"; speed="$3"; duplex="${4:-full}"
+	undo=""
+	[ -n "$port" ] && [ -n "$speed" ] || { echo "usage: $0 set <port> <auto|10|100|1000|2500> [half|full]" >&2; exit 1; }
+
+	if [ -e "/sys/class/net/$port" ]; then
+		prev_speed=$(cat "/sys/class/net/$port/speed" 2>/dev/null)
+		prev_duplex=$(cat "/sys/class/net/$port/duplex" 2>/dev/null)
+		prev_autoneg=$(ethtool "$port" 2>/dev/null |
+			sed -n 's/.*Auto-negotiation:[ \t]*\(on\|off\).*/\1/p' | head -n1)
+		[ "$prev_speed" = "-1" ] && prev_speed=""
+
+		if sf2_multigig "$port"; then
+			undo="ethtool -s $port autoneg on advertise $(adv_mask $(sf2_advertised "$port"))"
+		elif [ "$prev_autoneg" = "on" ] || [ -z "$prev_speed" ]; then
+			undo="ethtool -s $port autoneg on"
+		else
+			undo="ethtool -s $port speed $prev_speed duplex $prev_duplex autoneg off"
+		fi
+
+		sf2_set "$port" "$speed" "$duplex" || exit 1
+		arm_revert "$port" "$undo"
+		logger -t ax6000-ports "$port -> $speed/$duplex, revert armed (${REVERT_DELAY}s)"
+	else
+		# 53134 port: lan5..lan8 -> dev 0..3
+		case "$port" in
+		lan5) d=0 ;; lan6) d=1 ;; lan7) d=2 ;; lan8) d=3 ;;
+		*) echo "unknown port: $port" >&2; exit 1 ;;
+		esac
+		ext_present || { echo "external switch not present in this image" >&2; exit 1; }
+		undo=$(ext_undo "$d") || exit 1
+		ext_set "$d" "$speed" "$duplex" || exit 1
+		arm_revert "$port" "ext_set $d $undo"
+		logger -t ax6000-ports "53134 $port (dev$d) -> $speed/$duplex, revert armed (${REVERT_DELAY}s)"
+	fi
+	;;
+flow)
+	# flow <port> <on|off|auto>. Pause frames do not drop the link, so no
+	# revert is armed - the worst case is throughput, not reachability.
+	port="$2"; want="$3"
+	[ -e "/sys/class/net/$port" ] || { echo "flow control needs a netdev: $port" >&2; exit 1; }
+	sf2_flow_set "$port" "$want" || { echo "usage: $0 flow <port> <on|off|auto>" >&2; exit 1; }
+	logger -t ax6000-ports "$port flow control -> $want"
+	;;
+admin)
+	# admin <port> <up|down>. Taking a port down is exactly as dangerous as
+	# forcing a wrong speed on it - more so, since there is no negotiation to
+	# fall back on - so it gets the same revert.
+	port="$2"; want="$3"
+	[ -e "/sys/class/net/$port" ] || { echo "admin state needs a netdev: $port" >&2; exit 1; }
+	case "$want" in
+	up|down) ;;
+	*) echo "usage: $0 admin <port> <up|down>" >&2; exit 1 ;;
+	esac
+	prev=$(sf2_admin "$port")
+	ip link set "$port" "$want" || exit 1
+	arm_revert "$port" "ip link set $port $prev"
+	logger -t ax6000-ports "$port admin -> $want (was $prev), revert armed (${REVERT_DELAY}s)"
+	;;
+confirm)
+	rm -f "$CONF_STATE"
+	cancel_revert
+	logger -t ax6000-ports "change confirmed, revert cancelled"
+	;;
+revert)
+	do_revert
+	;;
+*)
+	echo "usage: $0 {cable <port>|cable-result|status|set <port> <auto|10|100|1000|2500> [half|full]|flow <port> <on|off|auto>|admin <port> <up|down>|clear|confirm|revert}" >&2
+	exit 1
+	;;
+esac

@@ -1,0 +1,13 @@
+# TP-Link Archer AX11000 v1 - first test image (2026-09-30). Goes AFTER base/dev/bt: it switches the device
+# profile from the AX6000 to the AX11000 (every TARGET_DEVICES image of the target is built anyway).
+# CONFIG_TARGET_bcm4908_generic_DEVICE_tplink_archer-ax6000-v1 is not set
+CONFIG_TARGET_bcm4908_generic_DEVICE_tplink_archer-ax11000-v1=y
+# The test image answers on 192.168.2.1 (also in failsafe): router #1, the AX6000, keeps 192.168.1.1 on the
+# same PC, and two routers on one address would fight over the PC's routes.
+# the image and preinit options are only settable behind these two menu gates
+CONFIG_IMAGEOPT=y
+CONFIG_PREINITOPT=y
+CONFIG_TARGET_DEFAULT_LAN_IP_FROM_PREINIT=y
+CONFIG_TARGET_PREINIT_IP="192.168.2.1"
+CONFIG_TARGET_PREINIT_NETMASK="255.255.255.0"
+CONFIG_TARGET_PREINIT_BROADCAST="192.168.2.255"

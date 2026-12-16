@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mlody1212 <kudzo51@gmail.com>
+Date: Thu, 12 Nov 2026 21:02:46 +0100
+Subject: [PATCH] net: bcm4908_enet: drop RX frames longer than the buffer
+
+OpenWrt only: hardening, not sent upstream. The RX path takes the frame
+length from the DMA descriptor and hands it to skb_put() unchecked. A
+length larger than the buffer was seen on the device only after the RX
+channel's MAX_BURST was raised to 32 by hand (the descriptor said 3392
+bytes) and ended in skb_over_panic() from the NAPI poll; with the
+driver's own value, 8, it has not been seen in about 18 million frames.
+Treat such a descriptor like a bad frame: drop it, count it in
+rx_errors and rx_length_errors and warn once. On 12 November the DMA
+stalled after such a frame, so this keeps the kernel up but does not
+keep the network going.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+ drivers/net/ethernet/broadcom/bcm4908_enet.c | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+--- a/drivers/net/ethernet/broadcom/bcm4908_enet.c
++++ b/drivers/net/ethernet/broadcom/bcm4908_enet.c
+@@ -753,12 +753,21 @@ static int bcm4908_enet_poll_rx(struct n
+ 
+ 		len = (ctl & DMA_CTL_LEN_DESC_BUFLENGTH) >> DMA_CTL_LEN_DESC_BUFLENGTH_SHIFT;
+ 
+-		if (len < ETH_ZLEN ||
++		/* A length past the buffer would make skb_put() panic the kernel */
++		if (len < ETH_ZLEN || len > ENET_RX_BUF_DMA_SIZE ||
+ 		    (ctl & (DMA_CTL_STATUS_SOP | DMA_CTL_STATUS_EOP)) != (DMA_CTL_STATUS_SOP | DMA_CTL_STATUS_EOP)) {
+ 			dma_unmap_single(dev, slot.dma_addr,
+ 					 ENET_RX_BUF_DMA_SIZE, DMA_FROM_DEVICE);
+ 			skb_free_frag(slot.buf);
+-			enet->netdev->stats.rx_dropped++;
++			if (len > ENET_RX_BUF_DMA_SIZE) {
++				netdev_warn_once(enet->netdev,
++						 "RX descriptor length %d is past the buffer\n",
++						 len);
++				enet->netdev->stats.rx_length_errors++;
++				enet->netdev->stats.rx_errors++;
++			} else {
++				enet->netdev->stats.rx_dropped++;
++			}
+ 			break;
+ 		}
+ 

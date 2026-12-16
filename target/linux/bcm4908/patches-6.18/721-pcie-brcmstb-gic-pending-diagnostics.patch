@@ -1,0 +1,104 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] PCI: brcmstb: dump pending GIC SPIs to find the MSI line
+
+Diagnostic only - no behavioural change. Depends on patch 720.
+
+720 proved the hardware does raise MSI on the BCM4908 and that we simply are not
+listening on the right line (task #60):
+
+  /sys/kernel/debug/80040000.pcie-msi -> INT_STATUS 0x00000001   (latched)
+  /sys/kernel/debug/80050000.pcie-msi -> INT_STATUS 0x00000001   (latched)
+  /proc/interrupts                    -> brcmf_pcie_intr 0 0 0 0
+
+MSI_INT_STATUS is cleared only by brcm_pcie_msi_isr(), so a latched bit together
+with a zero count means the block asserted its output and nobody serviced it.
+
+Which GIC line that is remains unknown. Upstream bcm4908.dtsi has no MSI at all,
+the vendor DTS uses one "pcie" interrupt per controller (SPI 59/60/61), and the
+Broadcom GPL numbering (INTERRUPT_ID_*) is an internal table rather than GIC
+SPIs. Our DT therefore guesses that MSI shares SPI 59 with the host controller,
+and the zero count says the guess is wrong.
+
+An asserted-but-unrequested line is invisible in /proc/interrupts because Linux
+leaves it masked, but the distributor still records it: GICD_ISPENDR latches
+pending state regardless of the enable mask. Dumping it names the line directly
+instead of costing one flash per guess.
+
+  cat /sys/kernel/debug/gic-pending
+
+Read it while the interfaces are up. SPI 59/60/61 should be absent (they are
+handled); an unfamiliar number that appears is the MSI output. Put it in the
+"msi" entry of the pcie interrupts property.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/pci/controller/pcie-brcmstb.c
++++ b/drivers/pci/controller/pcie-brcmstb.c
+@@ -511,6 +511,58 @@ static int brcm_msi_diag_show(struct seq
+ }
+ DEFINE_SHOW_ATTRIBUTE(brcm_msi_diag);
+ 
++/* Which GIC line is the MSI block actually asserting? (task #60)
++ *
++ * A line nobody requested stays masked, so it never shows up in
++ * /proc/interrupts - but GICD_ISPENDR latches the pending bit regardless of the
++ * enable mask. Reading it names the line, instead of costing one flash per
++ * guessed SPI.
++ *
++ * GIC hwirq 32.. are the SPIs, and "GIC_SPI n" in a device tree means hwirq
++ * n + 32, so subtract 32 to get the number to write back into the DT.
++ */
++#define GICD_ISPENDR		0x200
++#define GIC_HWIRQ_SPI_BASE	32
++#define GIC_HWIRQ_MAX		256
++
++static int brcm_gic_pending_show(struct seq_file *s, void *unused)
++{
++	struct device_node *np;
++	void __iomem *gicd;
++	int hwirq, found = 0;
++
++	np = of_find_compatible_node(NULL, NULL, "arm,gic-400");
++	if (!np) {
++		seq_puts(s, "no arm,gic-400 node\n");
++		return 0;
++	}
++
++	/* reg[0] is the distributor. */
++	gicd = of_iomap(np, 0);
++	of_node_put(np);
++	if (!gicd) {
++		seq_puts(s, "cannot map GIC distributor\n");
++		return 0;
++	}
++
++	seq_puts(s, "pending SPIs (DT numbering, i.e. GIC_SPI n):\n");
++	for (hwirq = GIC_HWIRQ_SPI_BASE; hwirq < GIC_HWIRQ_MAX; hwirq++) {
++		u32 word = readl(gicd + GICD_ISPENDR + (hwirq / 32) * 4);
++
++		if (word & BIT(hwirq % 32)) {
++			seq_printf(s, "  SPI %d  (hwirq %d)\n",
++				   hwirq - GIC_HWIRQ_SPI_BASE, hwirq);
++			found++;
++		}
++	}
++	if (!found)
++		seq_puts(s, "  none\n");
++
++	iounmap(gicd);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(brcm_gic_pending);
++
+ static void brcm_pcie_msi_isr(struct irq_desc *desc)
+ {
+ 	struct irq_chip *chip = irq_desc_get_chip(desc);
+@@ -721,6 +773,8 @@ static int brcm_pcie_enable_msi(struct b
+ 	debugfs_create_file(devm_kasprintf(dev, GFP_KERNEL, "%s-msi",
+ 					   dev_name(dev)),
+ 			    0444, NULL, msi, &brcm_msi_diag_fops);
++	debugfs_create_file("gic-pending", 0444, NULL, NULL,
++			    &brcm_gic_pending_fops);
+ 	pcie->msi = msi;
+ 
+ 	return 0;

@@ -1,0 +1,71 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# FULL profile: what the stock firmware offers and base.seed does not, taken
+# from the stock web UI and the stock configuration (docs/STOCK-PANEL-VS-OPENWRT.md,
+# import report of #89). Added on top of base (and dev). Task #76.
+#
+#   UPnP                 miniupnpd + LuCI page (UPnP is ON in the stock config)
+#   NAT helpers (ALG)    ftp, tftp, sip, h323, pptp, rtsp... (stock ALG list; the
+#                        port forward of TCP 21 in the stock config needs ftp)
+#   QoS                  SQM with cake (QoS is ON in stock; costs CPU at ~1 Gb/s);
+#                        ax6000-lan-cake: optional cake on the LAN ports (off)
+#   Attack protection    ax6000-ochrona: the switch's DoS filter, WAN ping and flood limits (off)
+#   DFS scanner          ax6000-dfs-skaner: 5 GHz neighbours around radar detections (on, scans every 3 min)
+#   Dynamic DNS          ddns-scripts + LuCI page
+#   VPN                  WireGuard and OpenVPN (LuCI proto pages); clients like
+#                        stock's VPN client: L2TP (xl2tpd), PPTP (ppp-mod-pptp) -
+#                        both through luci-proto-ppp - and IPsec (strongSwan with
+#                        the swanctl LuCI page). Added 2026-10-03 (#76).
+#   IPTV                 igmpproxy (stock IPTV/IGMP proxy)
+#   WiFi schedule        wifischedule + LuCI page (stock WiFi schedule)
+#   Bluetooth            BCM20704 on the high speed UART (patches 303, 751): hci_uart
+#                        with the Broadcom protocol, patch RAM, BlueZ daemon and
+#                        bluetoothctl (stock uses BT for the Tether app's first setup)
+#
+# ALG needs no extra settings: fw4 attaches the conntrack helpers by itself
+# (auto_helper, on by default, in zones without masquerading - the LAN).
+# Not here: hardware NAT through the Runner, which comes later.
+CONFIG_PACKAGE_miniupnpd-nftables=y
+CONFIG_PACKAGE_luci-app-upnp=y
+CONFIG_PACKAGE_kmod-nf-nathelper=y
+CONFIG_PACKAGE_kmod-nf-nathelper-extra=y
+CONFIG_PACKAGE_sqm-scripts=y
+CONFIG_PACKAGE_luci-app-sqm=y
+CONFIG_PACKAGE_ax6000-lan-cake=y
+CONFIG_PACKAGE_ax6000-ochrona=y
+CONFIG_PACKAGE_ax6000-dfs-skaner=y
+CONFIG_PACKAGE_ddns-scripts=y
+CONFIG_PACKAGE_luci-app-ddns=y
+CONFIG_PACKAGE_kmod-wireguard=y
+CONFIG_PACKAGE_wireguard-tools=y
+CONFIG_PACKAGE_luci-proto-wireguard=y
+CONFIG_PACKAGE_igmpproxy=y
+CONFIG_PACKAGE_wifischedule=y
+CONFIG_PACKAGE_luci-app-wifischedule=y
+CONFIG_PACKAGE_kmod-bluetooth=y
+CONFIG_PACKAGE_kmod-hci-uart-bcm=y
+CONFIG_PACKAGE_bcm20704-firmware=y
+CONFIG_PACKAGE_bluez-daemon=y
+CONFIG_PACKAGE_bluez-utils=y
+CONFIG_PACKAGE_luci-app-ttyd=y
+CONFIG_PACKAGE_openvpn-openssl=y
+CONFIG_PACKAGE_luci-proto-openvpn=y
+CONFIG_PACKAGE_qrencode=y
+CONFIG_PACKAGE_shadow-utils=y
+# CONFIG_shadow-all is not set
+CONFIG_PACKAGE_shadow-useradd=y
+CONFIG_PACKAGE_shadow-userdel=y
+CONFIG_PACKAGE_shadow-usermod=y
+CONFIG_PACKAGE_shadow-groupadd=y
+CONFIG_PACKAGE_shadow-groupdel=y
+CONFIG_PACKAGE_ppp-mod-pptp=y
+CONFIG_PACKAGE_xl2tpd=y
+CONFIG_PACKAGE_strongswan=y
+CONFIG_PACKAGE_strongswan-mod-openssl=y
+CONFIG_PACKAGE_strongswan-default=y
+CONFIG_PACKAGE_luci-app-strongswan-swanctl=y
+# Mesh of access points on a wired backhaul (#101): usteer and its LuCI page.
+# Switched off by uci-defaults 82 until a mesh needs it; ax6000-steer gives way to it.
+CONFIG_PACKAGE_usteer=y
+CONFIG_PACKAGE_luci-app-usteer=y

@@ -1,0 +1,24 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# ax6000-wifi-cal [status|apply]: which WiFi calibration the radios use - this
+# unit's own (TP-Link's factory values in tp_data/radio_bk, or in a backup copy
+# in /etc/ax6000-kalibracja when tp_data has none) or the image's; see
+# /lib/ax6000/wifi-cal.sh. "apply" rebuilds the NVRAM file, which the radios
+# take at the next boot; every boot does that by itself.
+
+. /lib/ax6000/wifi-cal.sh
+
+case "$1" in
+""|status)
+	wifi_cal_status
+	;;
+apply)
+	wifi_cal_apply
+	wifi_cal_status
+	;;
+*)
+	echo "usage: $0 [status|apply]" >&2
+	exit 2
+	;;
+esac

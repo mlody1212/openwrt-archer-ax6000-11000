@@ -1,0 +1,104 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] PCI: brcmstb: expose MSI controller state via debugfs
+
+Diagnostic only - no behavioural change.
+
+On the BCM4908 the MSI plumbing looks entirely healthy and yet not one MSI ever
+arrives (task #60). Measured on an Archer AX6000 v1:
+
+  /proc/interrupts:
+    24:  0 0 0 0  BRCM STB PCIe MSI 134742016 Edge  brcmf_pcie_intr
+    25:  0 0 0 0  BRCM STB PCIe MSI 524288   Edge  brcmf_pcie_intr
+  lspci -vv:
+    Control: Mem+ BusMaster+ ... DisINTx+
+    Capabilities: [58] MSI: Enable+ Count=1/32 Maskable- 64bit+
+
+The domain is registered, vectors are allocated, the endpoint has MSI enabled and
+bus mastering on - and the counters stay at zero on all four CPUs.
+
+Two hypotheses remain, and they need different fixes:
+
+  (A) the wrong GIC SPI. Upstream bcm4908.dtsi has a single "pcie" interrupt and
+      no MSI at all, so our DT reuses SPI 59 for index 1 on the assumption that
+      the block aggregates both. bcm2711 uses two *different* SPIs (147/148), so
+      that assumption may be wrong - the chained handler would then sit on a line
+      the hardware never raises.
+
+  (B) the firmware never emits MSI. The dongle signals through the mailbox
+      register and soft-doorbells, which the poll path reads successfully.
+
+MSI_INT_STATUS separates them: the bits latch, and only brcm_pcie_msi_isr()
+clears them. Non-zero under load with a zero interrupt count means the hardware
+does raise MSI and we are not listening on the right line. Zero under load means
+nothing is raised at all.
+
+Read on demand while traffic runs:
+
+  cat /sys/kernel/debug/80040000.pcie-msi
+  cat /sys/kernel/debug/80050000.pcie-msi
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/pci/controller/pcie-brcmstb.c
++++ b/drivers/pci/controller/pcie-brcmstb.c
+@@ -5,6 +5,7 @@
+ #include <linux/bitops.h>
+ #include <linux/clk.h>
+ #include <linux/compiler.h>
++#include <linux/debugfs.h>
+ #include <linux/delay.h>
+ #include <linux/init.h>
+ #include <linux/interrupt.h>
+@@ -28,6 +29,7 @@
+ #include <linux/printk.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/reset.h>
++#include <linux/seq_file.h>
+ #include <linux/sizes.h>
+ #include <linux/slab.h>
+ #include <linux/string.h>
+@@ -484,6 +486,31 @@ static const struct msi_parent_ops brcm_
+ 	.init_dev_msi_info	= msi_lib_init_dev_msi_info,
+ };
+ 
++/* Diagnostic window into the MSI block (task #60). INT_STATUS latches and is
++ * cleared only by brcm_pcie_msi_isr(), so reading it under load says whether
++ * the hardware raises MSI at all - which is exactly what we cannot tell from
++ * /proc/interrupts when the count is stuck at zero.
++ */
++static int brcm_msi_diag_show(struct seq_file *s, void *unused)
++{
++	struct brcm_msi *msi = s->private;
++
++	seq_printf(s, "irq          %d\n", msi->irq);
++	seq_printf(s, "legacy       %d  shift %d  nr %d\n",
++		   msi->legacy, msi->legacy_shift, msi->nr);
++	seq_printf(s, "target_addr  0x%llx\n", msi->target_addr);
++	seq_printf(s, "INT_STATUS   0x%08x\n",
++		   readl(msi->intr_base + MSI_INT_STATUS));
++	seq_printf(s, "BAR_CFG_LO   0x%08x\n",
++		   readl(msi->base + PCIE_MISC_MSI_BAR_CONFIG_LO));
++	seq_printf(s, "BAR_CFG_HI   0x%08x\n",
++		   readl(msi->base + PCIE_MISC_MSI_BAR_CONFIG_HI));
++	seq_printf(s, "DATA_CFG     0x%08x\n",
++		   readl(msi->base + PCIE_MISC_MSI_DATA_CONFIG));
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(brcm_msi_diag);
++
+ static void brcm_pcie_msi_isr(struct irq_desc *desc)
+ {
+ 	struct irq_chip *chip = irq_desc_get_chip(desc);
+@@ -688,6 +715,12 @@ static int brcm_pcie_enable_msi(struct b
+ 	irq_set_chained_handler_and_data(msi->irq, brcm_pcie_msi_isr, msi);
+ 
+ 	brcm_msi_set_regs(msi);
++
++	/* On demand only: a periodic dump would print from the data path, and on
++	 * a 115200 console that costs packets (see brcmfmac's poll_work). */
++	debugfs_create_file(devm_kasprintf(dev, GFP_KERNEL, "%s-msi",
++					   dev_name(dev)),
++			    0444, NULL, msi, &brcm_msi_diag_fops);
+ 	pcie->msi = msi;
+ 
+ 	return 0;

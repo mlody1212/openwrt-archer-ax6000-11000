@@ -1,0 +1,13 @@
+{
+	"admin/system/thermal": {
+		"title": "Temperature",
+		"order": 61,
+		"action": {
+			"type": "view",
+			"path": "thermal"
+		},
+		"depends": {
+			"acl": [ "luci-app-thermal" ]
+		}
+	}
+}

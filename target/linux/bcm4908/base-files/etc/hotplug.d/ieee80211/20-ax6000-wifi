@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# Apply the AX6000 wireless defaults once the phys actually exist.
+#
+# brcmfmac registers the two BCM43684 phys about 65 s into boot, long after
+# uci-defaults has run and given up. Without this rule a clean flash leaves both
+# radios unconfigured until the next reboot (task #67).
+#
+# The shared script is a no-op if it has already run (it drops a marker), so a
+# second phy appearing - or a driver reload - will not stomp on settings the user
+# has changed since.
+
+[ "$ACTION" = "add" ] || return 0
+[ -x /lib/ax6000/wifi-config.sh ] || return 0
+
+# Only bother once both radios are up, otherwise the first event would configure
+# one radio, write the marker and leave the second one untouched.
+phys=0
+for p in /sys/class/ieee80211/phy*; do
+	[ -e "$p" ] && phys=$((phys + 1))
+done
+[ "$phys" -ge 2 ] || return 0
+
+/lib/ax6000/wifi-config.sh || return 0
+
+# Nothing has started the radios yet at this point in a fresh boot, so bring the
+# freshly written config up. `wifi up` (not `reload`) on purpose: this path only
+# runs when the marker was absent, i.e. the radios were never configured.
+/sbin/wifi up >/dev/null 2>&1 &

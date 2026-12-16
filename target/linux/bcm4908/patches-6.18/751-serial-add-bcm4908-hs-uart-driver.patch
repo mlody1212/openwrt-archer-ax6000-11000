@@ -1,0 +1,662 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Tue, 29 Sep 2026 17:10:00 +0200
+Subject: [PATCH] tty: serial: add a driver for the BCM4908 high speed UART
+
+The BCM4908 has a second UART next to the console one, with deep FIFOs,
+hardware RTS and rates up to 3 Mbit/s. On the TP-Link Archer AX6000 it
+connects the board's Bluetooth controller, a Broadcom BCM20704, which
+mainline could not reach so far. Broadcom only ships an out-of-tree
+driver for it (bcmdrivers/opensource/char/hs_uart), which this one
+follows for the register layout and the set-up sequence.
+
+The driver is a plain serial_core port, so serdev and hci_uart can sit
+on top of it. The device tree may give an interrupt; without one the
+port is polled from an hrtimer every millisecond, which is plenty for
+the Bluetooth controller at its 115200 baud reset rate. With CRTSCTS the
+hardware drives RTS from the RX FIFO level (AUTO_RTS). TX is not held
+back for CTS: the BCM20704 has been seen keeping CTS deasserted after
+power-up until the first command was exchanged, so the driver sets
+UPSTAT_AUTOCTS and serial core does not stop TX on CTS either. The port
+can halt TX on CTS in hardware (AUTO_TX_DISABLE); that is left for when
+the link runs at higher rates.
+
+The interrupt status bits latch, so the handler clears the ones it has
+handled (a condition that still holds sets its bit again) and reads the
+register back, so the level interrupt is low before it ends; otherwise it
+comes once more with no status. Without the clearing, the first received
+byte would keep the line asserted for good. RX interrupts come at 16 bytes
+in the FIFO, or with the residue interrupt once fewer have waited for a
+while, so an HCI event costs one interrupt instead of one per byte.
+
+Checked on the Archer AX6000: a polling test module got answers to
+HCI_Reset (status 0) and HCI_Read_Local_Version (HCI 8, LMP 7, subversion
+0x220b, manufacturer Broadcom); with this driver, serdev and hci_bcm the
+controller loads its patch RAM and scans (LE and BR/EDR, 0 HCI errors).
+The interrupt, GIC SPI 34, was tested with a module before it went into
+the device tree: the handler above took one call per received byte over
+20 HCI exchanges, none without status and none while idle; with the
+level at 16 and the residue interrupt, one call per answer, also after
+the controller went to 2 Mbit/s (Broadcom's Update UART Baud Rate).
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- /dev/null
++++ b/Documentation/devicetree/bindings/serial/brcm,bcm4908-hs-uart.yaml
+@@ -0,0 +1,53 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/serial/brcm,bcm4908-hs-uart.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Broadcom BCM4908 high speed UART
++
++description:
++  The second UART of the BCM4908, with deep FIFOs and hardware RTS. Boards
++  connect their Bluetooth controller to it.
++
++maintainers:
++  - mlody1212 <kudzo51@gmail.com>
++
++allOf:
++  - $ref: serial.yaml#
++
++properties:
++  compatible:
++    const: brcm,bcm4908-hs-uart
++
++  reg:
++    maxItems: 1
++
++  interrupts:
++    maxItems: 1
++    description: Without an interrupt the driver polls the port.
++
++  clocks:
++    maxItems: 1
++
++required:
++  - compatible
++  - reg
++  - clocks
++
++unevaluatedProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/interrupt-controller/arm-gic.h>
++
++    serial@ff858400 {
++        compatible = "brcm,bcm4908-hs-uart";
++        reg = <0xff858400 0x1e0>;
++        interrupts = <GIC_SPI 34 IRQ_TYPE_LEVEL_HIGH>;
++        clocks = <&periph_clk>;
++
++        bluetooth {
++            compatible = "brcm,bcm20702a1";
++        };
++    };
+--- a/drivers/tty/serial/Kconfig
++++ b/drivers/tty/serial/Kconfig
+@@ -1100,6 +1100,18 @@ config SERIAL_BCM63XX_CONSOLE
+ 	  If you have enabled the serial port on the BCM63xx CPU
+ 	  you can make it the console by answering Y to this option.
+ 
++config SERIAL_BCM4908_HSUART
++	tristate "Broadcom BCM4908 high speed UART support"
++	depends on ARCH_BCMBCA || COMPILE_TEST
++	select SERIAL_CORE
++	help
++	  The high speed UART of the Broadcom BCM4908, which connects the
++	  Bluetooth controller on boards like the TP-Link Archer AX6000.
++	  Without an interrupt in the device tree the port is polled.
++
++	  To compile this driver as a module, choose M here: the module will
++	  be called bcm4908_hsuart.
++
+ config SERIAL_GRLIB_GAISLER_APBUART
+ 	tristate "GRLIB APBUART serial support"
+ 	depends on OF && SPARC
+--- a/drivers/tty/serial/Makefile
++++ b/drivers/tty/serial/Makefile
+@@ -33,6 +33,7 @@ obj-$(CONFIG_SERIAL_AR933X)		+= ar933x_u
+ obj-$(CONFIG_SERIAL_ARC)		+= arc_uart.o
+ obj-$(CONFIG_SERIAL_ATMEL)		+= atmel_serial.o
+ obj-$(CONFIG_SERIAL_BCM63XX)		+= bcm63xx_uart.o
++obj-$(CONFIG_SERIAL_BCM4908_HSUART)	+= bcm4908_hsuart.o
+ obj-$(CONFIG_SERIAL_CLPS711X)		+= clps711x.o
+ obj-$(CONFIG_SERIAL_CPM)		+= cpm_uart.o
+ obj-$(CONFIG_SERIAL_CONEXANT_DIGICOLOR)	+= digicolor-usart.o
+--- /dev/null
++++ b/drivers/tty/serial/bcm4908_hsuart.c
+@@ -0,0 +1,530 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Broadcom BCM4908 high speed UART
++ *
++ * The BCA SoCs have a second UART next to the console one, with deep FIFOs,
++ * hardware RTS and baud rates up to 3 Mbit/s. Boards like the TP-Link
++ * Archer AX6000 connect their Bluetooth controller to it. The register
++ * layout follows Broadcom's hs_uart driver (bcmdrivers/opensource/char/
++ * hs_uart). Without an interrupt in the device tree the port is polled.
++ */
++
++#include <linux/bits.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/hrtimer.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/math64.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/serial_core.h>
++#include <linux/tty.h>
++#include <linux/tty_flip.h>
++
++#define DRIVER_NAME		"bcm4908-hsuart"
++#define DEV_NAME		"ttyHS"
++
++#define HSUART_PTU_HC		0x14
++#define  HSUART_PTU_HC_DATA	BIT(1)
++#define HSUART_DATA		0x1c
++#define HSUART_INT_STAT		0x84
++#define HSUART_INT_EN		0xa8
++#define  HSUART_TXFIFOFULL	BIT(0)
++#define  HSUART_TXFIFOAEMPTY	BIT(1)
++#define  HSUART_RXFIFOAFULL	BIT(2)
++#define  HSUART_RXFIFOEMPTY	BIT(3)
++#define  HSUART_RXFIFORES	BIT(4)	/* bytes below the level for a while */
++#define  HSUART_RX_INTS		(HSUART_RXFIFOAFULL | HSUART_RXFIFORES)
++#define  HSUART_INT_ALL		0xff
++#define HSUART_DHBR		0x180
++#define HSUART_DLBR		0x184
++#define HSUART_FCR		0x190
++#define HSUART_LCR		0x19c
++#define  HSUART_LCR_RTSOEN	BIT(6)
++#define  HSUART_LCR_TXOEN	BIT(5)
++#define  HSUART_LCR_RXEN	BIT(3)
++#define  HSUART_LCR_EPS		BIT(2)
++#define  HSUART_LCR_PEN		BIT(1)
++#define  HSUART_LCR_STB		BIT(0)
++#define HSUART_MCR		0x1a0
++#define  HSUART_MCR_BAUD_ADJ_EN	BIT(7)
++#define  HSUART_MCR_AUTO_RTS	BIT(5)
++#define  HSUART_MCR_HIGH_RATE	BIT(3)
++#define  HSUART_MCR_PROG_RTS	BIT(1)
++#define  HSUART_MCR_TX_ENABLE	BIT(0)
++#define HSUART_LSR		0x1a4
++#define  HSUART_LSR_TX_DATA	BIT(2)
++#define  HSUART_LSR_RX_OVERFLOW	BIT(0)
++#define HSUART_MSR		0x1a8
++#define  HSUART_MSR_CTS_STAT	BIT(0)	/* clear while CTS is asserted */
++#define HSUART_RFL		0x1ac
++#define HSUART_TFL		0x1b0
++#define HSUART_RFC		0x1b4
++#define HSUART_ESC		0x1b8
++#define HSUART_HOPKT_LEN	0x1c8
++#define HSUART_HIPKT_LEN	0x1cc
++#define HSUART_HO_BSIZE		0x1d8
++#define HSUART_HI_BSIZE		0x1dc
++
++#define HSUART_FIFO_SIZE	1040
++#define HSUART_POLL_NS		(1 * NSEC_PER_MSEC)
++#define HSUART_RX_LEVEL		16	/* RX interrupt at 16 bytes, or on residue */
++#define HSUART_MAX_DIV		255	/* DLBR holds 256 - divider */
++
++struct bcm4908_hsuart {
++	struct uart_port port;
++	struct hrtimer poll;
++	bool polled;
++};
++
++static struct uart_driver bcm4908_hsuart_driver;
++
++static struct bcm4908_hsuart *to_hsuart(struct uart_port *port)
++{
++	return container_of(port, struct bcm4908_hsuart, port);
++}
++
++static u32 hsuart_read(struct uart_port *port, unsigned int reg)
++{
++	return readl(port->membase + reg);
++}
++
++static void hsuart_write(struct uart_port *port, unsigned int reg, u32 val)
++{
++	writel(val, port->membase + reg);
++}
++
++static void hsuart_rmw(struct uart_port *port, unsigned int reg, u32 clr,
++		       u32 set)
++{
++	hsuart_write(port, reg, (hsuart_read(port, reg) & ~clr) | set);
++}
++
++static unsigned int bcm4908_hsuart_tx_empty(struct uart_port *port)
++{
++	return hsuart_read(port, HSUART_LSR) & HSUART_LSR_TX_DATA ?
++	       0 : TIOCSER_TEMT;
++}
++
++static void bcm4908_hsuart_set_mctrl(struct uart_port *port,
++				     unsigned int mctrl)
++{
++	/* with hardware flow control the port drives RTS itself */
++	if (hsuart_read(port, HSUART_MCR) & HSUART_MCR_AUTO_RTS)
++		return;
++
++	if (mctrl & TIOCM_RTS)
++		hsuart_rmw(port, HSUART_MCR, 0, HSUART_MCR_PROG_RTS);
++	else
++		hsuart_rmw(port, HSUART_MCR, HSUART_MCR_PROG_RTS, 0);
++}
++
++static unsigned int bcm4908_hsuart_get_mctrl(struct uart_port *port)
++{
++	/* no DSR and DCD lines */
++	unsigned int mctrl = TIOCM_DSR | TIOCM_CAR;
++
++	if (!(hsuart_read(port, HSUART_MSR) & HSUART_MSR_CTS_STAT))
++		mctrl |= TIOCM_CTS;
++
++	return mctrl;
++}
++
++static void bcm4908_hsuart_stop_tx(struct uart_port *port)
++{
++	if (!to_hsuart(port)->polled)
++		hsuart_rmw(port, HSUART_INT_EN, HSUART_TXFIFOAEMPTY, 0);
++}
++
++static bool bcm4908_hsuart_tx_ready(struct uart_port *port)
++{
++	return !(hsuart_read(port, HSUART_INT_STAT) & HSUART_TXFIFOFULL);
++}
++
++static void bcm4908_hsuart_tx_chars(struct uart_port *port)
++{
++	unsigned int pending;
++	u8 ch;
++
++	/* the status bits are sticky: clear, then read the live state */
++	hsuart_write(port, HSUART_INT_STAT, HSUART_TXFIFOFULL);
++	pending = uart_port_tx(port, ch, bcm4908_hsuart_tx_ready(port),
++			       hsuart_write(port, HSUART_DATA, ch));
++
++	/* the FIFO is full: go on when it has drained (not when TX is stopped) */
++	if (pending && !to_hsuart(port)->polled && !uart_tx_stopped(port)) {
++		hsuart_write(port, HSUART_INT_STAT, HSUART_TXFIFOAEMPTY);
++		hsuart_rmw(port, HSUART_INT_EN, 0, HSUART_TXFIFOAEMPTY);
++	}
++}
++
++static void bcm4908_hsuart_start_tx(struct uart_port *port)
++{
++	bcm4908_hsuart_tx_chars(port);
++}
++
++static void bcm4908_hsuart_stop_rx(struct uart_port *port)
++{
++	hsuart_rmw(port, HSUART_INT_EN, HSUART_RX_INTS, 0);
++	hsuart_rmw(port, HSUART_LCR, HSUART_LCR_RXEN, 0);
++}
++
++static void bcm4908_hsuart_break_ctl(struct uart_port *port, int break_state)
++{
++}
++
++static void bcm4908_hsuart_rx_chars(struct uart_port *port)
++{
++	struct tty_port *tport = &port->state->port;
++	unsigned int count = 0;
++
++	hsuart_write(port, HSUART_INT_STAT, HSUART_RXFIFOEMPTY);
++	while (!(hsuart_read(port, HSUART_INT_STAT) & HSUART_RXFIFOEMPTY) &&
++	       count < 1024) {
++		if (hsuart_read(port, HSUART_LSR) & HSUART_LSR_RX_OVERFLOW) {
++			port->icount.overrun++;
++			tty_insert_flip_char(tport, 0, TTY_OVERRUN);
++		}
++		port->icount.rx++;
++		tty_insert_flip_char(tport, hsuart_read(port, HSUART_DATA),
++				     TTY_NORMAL);
++		count++;
++	}
++
++	if (count)
++		tty_flip_buffer_push(tport);
++}
++
++static irqreturn_t bcm4908_hsuart_irq(int irq, void *dev_id)
++{
++	struct uart_port *port = dev_id;
++	u32 status;
++
++	uart_port_lock(port);
++	status = hsuart_read(port, HSUART_INT_STAT) &
++		 hsuart_read(port, HSUART_INT_EN);
++	if (status & HSUART_RX_INTS)
++		bcm4908_hsuart_rx_chars(port);
++	if (status & HSUART_TXFIFOAEMPTY) {
++		hsuart_rmw(port, HSUART_INT_EN, HSUART_TXFIFOAEMPTY, 0);
++		bcm4908_hsuart_tx_chars(port);
++	}
++	/*
++	 * The status bits latch, so clear the handled ones (a condition that
++	 * still holds sets its bit again). Read back so that the line is low
++	 * before the interrupt ends, else it comes once more with no status.
++	 */
++	hsuart_write(port, HSUART_INT_STAT, status);
++	hsuart_read(port, HSUART_INT_STAT);
++	uart_port_unlock(port);
++
++	return status ? IRQ_HANDLED : IRQ_NONE;
++}
++
++static enum hrtimer_restart bcm4908_hsuart_poll(struct hrtimer *timer)
++{
++	struct bcm4908_hsuart *hs = container_of(timer, struct bcm4908_hsuart,
++						 poll);
++	struct uart_port *port = &hs->port;
++	unsigned long flags;
++
++	uart_port_lock_irqsave(port, &flags);
++	bcm4908_hsuart_rx_chars(port);
++	bcm4908_hsuart_tx_chars(port);
++	uart_port_unlock_irqrestore(port, flags);
++
++	hrtimer_forward_now(timer, ns_to_ktime(HSUART_POLL_NS));
++	return HRTIMER_RESTART;
++}
++
++/* 16 clocks per bit; the extra clocks of a bit go to the high byte */
++static void bcm4908_hsuart_set_baud(struct uart_port *port, unsigned int baud)
++{
++	unsigned int div = port->uartclk / (16 * baud);
++	unsigned int extra;
++
++	extra = ((unsigned int)div_u64((u64)port->uartclk * 10, baud) -
++		 div * 16 * 10 + 5) / 10;
++
++	hsuart_write(port, HSUART_DLBR, 256 - div);
++	hsuart_rmw(port, HSUART_MCR, HSUART_MCR_HIGH_RATE, 0);
++	hsuart_write(port, HSUART_DHBR,
++		     extra ? ((extra / 2) | (extra / 2) << 4) + extra % 2 : 0);
++}
++
++static int bcm4908_hsuart_startup(struct uart_port *port)
++{
++	struct bcm4908_hsuart *hs = to_hsuart(port);
++	unsigned int i;
++	int err;
++
++	/* the sequence of Broadcom's init_hs_uart_port() */
++	hsuart_write(port, HSUART_LCR, 0);
++	hsuart_write(port, HSUART_MCR, 0);
++	hsuart_write(port, HSUART_PTU_HC, HSUART_PTU_HC_DATA);
++	hsuart_write(port, HSUART_INT_STAT, HSUART_INT_ALL);
++	hsuart_write(port, HSUART_INT_EN, 0);
++	hsuart_write(port, HSUART_FCR, 0);
++	hsuart_write(port, HSUART_LCR, HSUART_LCR_RTSOEN);
++	hsuart_write(port, HSUART_MCR, HSUART_MCR_BAUD_ADJ_EN);
++	hsuart_write(port, HSUART_TFL, 100);
++	hsuart_write(port, HSUART_RFC, 1039);
++	hsuart_write(port, HSUART_ESC, 0xda);	/* no SLIP escape */
++	hsuart_write(port, HSUART_HOPKT_LEN, 0);
++	hsuart_write(port, HSUART_HIPKT_LEN, 0);
++	hsuart_write(port, HSUART_HO_BSIZE, 3);
++	hsuart_write(port, HSUART_HI_BSIZE, 3);
++	hsuart_write(port, HSUART_RFL, HSUART_RX_LEVEL);
++
++	for (i = 0; i < 4096 &&
++	     !(hsuart_read(port, HSUART_INT_STAT) & HSUART_RXFIFOEMPTY); i++)
++		hsuart_read(port, HSUART_DATA);
++
++	hsuart_rmw(port, HSUART_LCR, 0, HSUART_LCR_RXEN | HSUART_LCR_TXOEN);
++	hsuart_rmw(port, HSUART_MCR, 0, HSUART_MCR_TX_ENABLE);
++
++	if (hs->polled) {
++		hrtimer_start(&hs->poll, ns_to_ktime(HSUART_POLL_NS),
++			      HRTIMER_MODE_REL_SOFT);
++		return 0;
++	}
++
++	err = request_irq(port->irq, bcm4908_hsuart_irq, 0,
++			  dev_name(port->dev), port);
++	if (err)
++		return err;
++	/*
++	 * One interrupt per 16 bytes; fewer bytes that have waited in the
++	 * FIFO for a while come with the residue interrupt (at 2 Mbit/s one
++	 * interrupt per HCI event instead of one per byte).
++	 */
++	hsuart_write(port, HSUART_INT_EN, HSUART_RX_INTS);
++
++	return 0;
++}
++
++static void bcm4908_hsuart_shutdown(struct uart_port *port)
++{
++	struct bcm4908_hsuart *hs = to_hsuart(port);
++
++	if (hs->polled)
++		hrtimer_cancel(&hs->poll);
++	hsuart_write(port, HSUART_INT_EN, 0);
++	if (!hs->polled)
++		free_irq(port->irq, port);
++
++	hsuart_write(port, HSUART_LCR, 0);
++	hsuart_write(port, HSUART_MCR, 0);
++}
++
++static void bcm4908_hsuart_set_termios(struct uart_port *port,
++				       struct ktermios *termios,
++				       const struct ktermios *old)
++{
++	unsigned int baud, min;
++	unsigned long flags;
++	u32 lcr;
++	int i;
++
++	/* 8 data bits only */
++	termios->c_cflag &= ~(CSIZE | CMSPAR);
++	termios->c_cflag |= CS8;
++
++	min = DIV_ROUND_UP(port->uartclk, 16 * HSUART_MAX_DIV);
++	baud = uart_get_baud_rate(port, termios, old, min, port->uartclk / 16);
++	/* 0 when no rate fits, e.g. for B0, which it takes as 9600 */
++	if (!baud)
++		baud = min;
++
++	uart_port_lock_irqsave(port, &flags);
++
++	for (i = 0; i < 1000 &&
++	     (hsuart_read(port, HSUART_LSR) & HSUART_LSR_TX_DATA); i++)
++		udelay(10);
++
++	bcm4908_hsuart_set_baud(port, baud);
++
++	lcr = hsuart_read(port, HSUART_LCR) &
++	      ~(HSUART_LCR_STB | HSUART_LCR_PEN | HSUART_LCR_EPS);
++	if (termios->c_cflag & CSTOPB)
++		lcr |= HSUART_LCR_STB;
++	if (termios->c_cflag & PARENB) {
++		lcr |= HSUART_LCR_PEN;
++		if (!(termios->c_cflag & PARODD))
++			lcr |= HSUART_LCR_EPS;
++	}
++	hsuart_write(port, HSUART_LCR, lcr);
++
++	/*
++	 * The port drives RTS from its RX FIFO level. TX is not held back
++	 * for CTS: the BCM20704 has been seen keeping CTS deasserted after
++	 * power-up until the first command was exchanged, so serial core
++	 * must not stop TX on CTS either.
++	 */
++	if (termios->c_cflag & CRTSCTS) {
++		hsuart_rmw(port, HSUART_MCR, HSUART_MCR_PROG_RTS,
++			   HSUART_MCR_AUTO_RTS);
++		port->status |= UPSTAT_AUTOCTS;
++	} else {
++		hsuart_rmw(port, HSUART_MCR, HSUART_MCR_AUTO_RTS, 0);
++		port->status &= ~UPSTAT_AUTOCTS;
++	}
++
++	uart_update_timeout(port, termios->c_cflag, baud);
++
++	uart_port_unlock_irqrestore(port, flags);
++}
++
++static const char *bcm4908_hsuart_type(struct uart_port *port)
++{
++	return port->type == PORT_GENERIC ? "BCM4908 HS-UART" : NULL;
++}
++
++static void bcm4908_hsuart_release_port(struct uart_port *port)
++{
++}
++
++static int bcm4908_hsuart_request_port(struct uart_port *port)
++{
++	return 0;
++}
++
++static void bcm4908_hsuart_config_port(struct uart_port *port, int flags)
++{
++	if (flags & UART_CONFIG_TYPE)
++		port->type = PORT_GENERIC;
++}
++
++static int bcm4908_hsuart_verify_port(struct uart_port *port,
++				      struct serial_struct *ser)
++{
++	if (ser->type != PORT_UNKNOWN && ser->type != PORT_GENERIC)
++		return -EINVAL;
++
++	return 0;
++}
++
++static const struct uart_ops bcm4908_hsuart_ops = {
++	.tx_empty	= bcm4908_hsuart_tx_empty,
++	.set_mctrl	= bcm4908_hsuart_set_mctrl,
++	.get_mctrl	= bcm4908_hsuart_get_mctrl,
++	.stop_tx	= bcm4908_hsuart_stop_tx,
++	.start_tx	= bcm4908_hsuart_start_tx,
++	.stop_rx	= bcm4908_hsuart_stop_rx,
++	.break_ctl	= bcm4908_hsuart_break_ctl,
++	.startup	= bcm4908_hsuart_startup,
++	.shutdown	= bcm4908_hsuart_shutdown,
++	.set_termios	= bcm4908_hsuart_set_termios,
++	.type		= bcm4908_hsuart_type,
++	.release_port	= bcm4908_hsuart_release_port,
++	.request_port	= bcm4908_hsuart_request_port,
++	.config_port	= bcm4908_hsuart_config_port,
++	.verify_port	= bcm4908_hsuart_verify_port,
++};
++
++static int bcm4908_hsuart_probe(struct platform_device *pdev)
++{
++	struct bcm4908_hsuart *hs;
++	struct uart_port *port;
++	struct resource *res;
++	struct clk *clk;
++	int irq;
++
++	hs = devm_kzalloc(&pdev->dev, sizeof(*hs), GFP_KERNEL);
++	if (!hs)
++		return -ENOMEM;
++	port = &hs->port;
++
++	port->membase = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
++	if (IS_ERR(port->membase))
++		return PTR_ERR(port->membase);
++	port->mapbase = res->start;
++
++	clk = devm_clk_get_enabled(&pdev->dev, NULL);
++	if (IS_ERR(clk))
++		return dev_err_probe(&pdev->dev, PTR_ERR(clk), "no clock\n");
++	port->uartclk = clk_get_rate(clk);
++	if (!port->uartclk)
++		return dev_err_probe(&pdev->dev, -EINVAL, "clock rate 0\n");
++
++	irq = platform_get_irq_optional(pdev, 0);
++	if (irq > 0) {
++		port->irq = irq;
++	} else {
++		hs->polled = true;
++		hrtimer_setup(&hs->poll, bcm4908_hsuart_poll, CLOCK_MONOTONIC,
++			      HRTIMER_MODE_REL_SOFT);
++		dev_info(&pdev->dev, "no interrupt, polling every %lu us\n",
++			 HSUART_POLL_NS / NSEC_PER_USEC);
++	}
++
++	port->dev = &pdev->dev;
++	port->ops = &bcm4908_hsuart_ops;
++	port->type = PORT_GENERIC;
++	port->iotype = UPIO_MEM32;
++	port->flags = UPF_BOOT_AUTOCONF;
++	port->fifosize = HSUART_FIFO_SIZE;
++	port->line = 0;
++
++	platform_set_drvdata(pdev, hs);
++
++	return uart_add_one_port(&bcm4908_hsuart_driver, port);
++}
++
++static void bcm4908_hsuart_remove(struct platform_device *pdev)
++{
++	struct bcm4908_hsuart *hs = platform_get_drvdata(pdev);
++
++	uart_remove_one_port(&bcm4908_hsuart_driver, &hs->port);
++}
++
++static const struct of_device_id bcm4908_hsuart_of_match[] = {
++	{ .compatible = "brcm,bcm4908-hs-uart" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, bcm4908_hsuart_of_match);
++
++static struct platform_driver bcm4908_hsuart_platform_driver = {
++	.probe = bcm4908_hsuart_probe,
++	.remove = bcm4908_hsuart_remove,
++	.driver = {
++		.name = DRIVER_NAME,
++		.of_match_table = bcm4908_hsuart_of_match,
++	},
++};
++
++static struct uart_driver bcm4908_hsuart_driver = {
++	.owner		= THIS_MODULE,
++	.driver_name	= DRIVER_NAME,
++	.dev_name	= DEV_NAME,
++	.nr		= 1,
++};
++
++static int __init bcm4908_hsuart_init(void)
++{
++	int err;
++
++	err = uart_register_driver(&bcm4908_hsuart_driver);
++	if (err)
++		return err;
++
++	err = platform_driver_register(&bcm4908_hsuart_platform_driver);
++	if (err)
++		uart_unregister_driver(&bcm4908_hsuart_driver);
++
++	return err;
++}
++
++static void __exit bcm4908_hsuart_exit(void)
++{
++	platform_driver_unregister(&bcm4908_hsuart_platform_driver);
++	uart_unregister_driver(&bcm4908_hsuart_driver);
++}
++
++module_init(bcm4908_hsuart_init);
++module_exit(bcm4908_hsuart_exit);
++
++MODULE_DESCRIPTION("Broadcom BCM4908 high speed UART driver");
++MODULE_LICENSE("GPL");

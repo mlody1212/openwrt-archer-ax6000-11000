@@ -1,0 +1,17 @@
+{
+	"luci-app-rejestrator": {
+		"description": "Grant access to the long-run logger (ax6000-rejestrator)",
+		"read": {
+			"file": {
+				"/usr/libexec/luci-rejestrator": [ "exec" ]
+			},
+			"uci": [ "ax6000-rejestrator" ]
+		},
+		"write": {
+			"file": {
+				"/usr/libexec/luci-rejestrator-ctl": [ "exec" ]
+			},
+			"uci": [ "ax6000-rejestrator" ]
+		}
+	}
+}

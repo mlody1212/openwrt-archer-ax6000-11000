@@ -1,0 +1,112 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Optional cake on the LAN ports.
+#
+# The switch's CPU port runs at 2-2.5 Gb/s without flow control, so what the
+# router sends to a 1 Gb/s (or slower) LAN port overflows that port's queue in
+# the switch, and the switch drops the excess: about 1 % of the frames at full
+# speed (2026-10-05 on the AX11000: 18 265 drops in 20 s at 941 Mb/s). TCP
+# resends them and the speed does not suffer. Cake shaping the port at 98.5 % of
+# its link speed keeps the queue in Linux instead: no drops, about 2 % less
+# speed, about 0.9 of a CPU core per port at 1 Gb/s (923 Mb/s, CPU 41 % instead
+# of 18 %). Pausing the CPU port instead was worse: one slow device on one port
+# held back all the others (939 -> 320 Mb/s).
+#
+# usage: ax6000-lan-cake on [percent] | off | status
+#   on       an SQM queue (cake, towards the device only) on every port of
+#            br-lan that has a link, at <percent> (default 98.5) of its speed;
+#            run it again after a device on a port changed its link speed
+#   off      remove those queues
+#   status   the queues, their rates and what cake dropped or marked
+#
+# The queues are ordinary SQM sections (sqm.lancake_<port>), so they show up in
+# LuCI under Network > SQM QoS and come back after a restart.
+
+PREFIX=lancake_
+RUN=/usr/lib/sqm/run.sh
+
+ports() {	# the ports of br-lan with a link: "<port> <Mb/s>"
+	local p s
+	[ -d /sys/class/net/br-lan/brif ] || { echo "no br-lan" >&2; return 1; }
+	for p in /sys/class/net/br-lan/brif/*; do
+		p=${p##*/}
+		s=$(cat "/sys/class/net/$p/speed" 2>/dev/null) || continue
+		[ "$s" -gt 0 ] 2>/dev/null || continue
+		echo "$p $s"
+	done
+}
+
+sections() {	# our SQM sections
+	uci -q show sqm | sed -n "s/^sqm\.\($PREFIX[^.=]*\)=queue$/\1/p"
+}
+
+on() {
+	local pct=${1:-98.5} p s kbit sec n=0
+	[ -x "$RUN" ] || { echo "sqm-scripts missing" >&2; exit 1; }
+	ports > /tmp/ax6000-lan-cake.ports || exit 1
+	while read -r p s; do
+		kbit=$(awk -v s="$s" -v p="$pct" 'BEGIN { printf "%d", s * 1000 * p / 100 }')
+		sec=$PREFIX$(echo "$p" | tr -c 'a-zA-Z0-9_\n' '_')
+		uci -q batch <<-EOF
+			set sqm.$sec=queue
+			set sqm.$sec.enabled=1
+			set sqm.$sec.interface=$p
+			set sqm.$sec.download=0
+			set sqm.$sec.upload=$kbit
+			set sqm.$sec.qdisc=cake
+			set sqm.$sec.script=piece_of_cake.qos
+			set sqm.$sec.linklayer=ethernet
+			set sqm.$sec.overhead=38
+			set sqm.$sec.qdisc_advanced=0
+		EOF
+		echo "$p: link $s Mb/s -> cake $((kbit / 1000)) Mb/s towards the device"
+		n=$((n + 1))
+	done < /tmp/ax6000-lan-cake.ports
+	rm -f /tmp/ax6000-lan-cake.ports
+	[ "$n" -gt 0 ] || { echo "no LAN port with a link"; exit 1; }
+	uci commit sqm
+	/etc/init.d/sqm enabled || /etc/init.d/sqm enable
+	for sec in $(sections); do
+		"$RUN" stop "$(uci -q get sqm.$sec.interface)" >/dev/null 2>&1
+		"$RUN" start "$(uci -q get sqm.$sec.interface)" >/dev/null 2>&1
+	done
+	status
+}
+
+off() {
+	local sec p
+	for sec in $(sections); do
+		p=$(uci -q get sqm.$sec.interface)
+		[ -x "$RUN" ] && "$RUN" stop "$p" >/dev/null 2>&1
+		uci -q delete sqm.$sec
+		echo "$p: cake removed"
+	done
+	uci -q commit sqm
+}
+
+status() {
+	local sec p
+	[ -n "$(sections)" ] || { echo "cake on the LAN ports: off"; return 0; }
+	for sec in $(sections); do
+		p=$(uci -q get sqm.$sec.interface)
+		printf '%s: link %s Mb/s, cake %s kbit/s: ' "$p" \
+			"$(cat /sys/class/net/$p/speed 2>/dev/null || echo '?')" "$(uci -q get sqm.$sec.upload)"
+		tc -s qdisc show dev "$p" root 2>/dev/null | awk '
+			/^qdisc cake/ { on = 1 }
+			/Sent/ { if (match($0, /dropped [0-9]+/)) d = substr($0, RSTART + 8, RLENGTH - 8) }
+			/^ *backlog/ { b = $2 }
+			/ecn_mark|marks/ { for (i = 2; i <= NF; i++) m += $i }
+			END {
+				if (!on) { print "NOT ACTIVE (port down, or SQM did not start it)"; exit }
+				printf "active, dropped %d, marked %d, backlog %s\n", d, m, b }'
+	done
+}
+
+case "$1" in
+on) on "$2" ;;
+off) off ;;
+status|"") status ;;
+*) sed -n '17,25p' "$0"; exit 1 ;;
+esac

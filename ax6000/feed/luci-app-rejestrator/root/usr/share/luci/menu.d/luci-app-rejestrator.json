@@ -1,0 +1,13 @@
+{
+	"admin/status/rejestrator": {
+		"title": "Long-run logger",
+		"order": 70,
+		"action": {
+			"type": "view",
+			"path": "rejestrator"
+		},
+		"depends": {
+			"acl": [ "luci-app-rejestrator" ]
+		}
+	}
+}

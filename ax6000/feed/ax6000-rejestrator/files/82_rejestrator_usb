@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# Mount any USB stick automatically (at /mnt/<device>) so the long-run logger
+# (task #107) finds it without manual fstab entries.
+# check_fs: run fsck before mounting. Linux never clears the "dirty" flag of a FAT
+# volume it found dirty at mount, so after one power cut every later boot said "Volume
+# was not properly unmounted", however cleanly the router shut down (all 39 sessions
+# up to 2026-10-04); fsck.fat -p clears it and repairs what a power cut left behind.
+[ -x /sbin/block ] || exit 0
+[ -f /etc/config/fstab ] || block detect > /etc/config/fstab 2>/dev/null
+uci -q get fstab.@global[0] >/dev/null || exit 0
+uci -q set fstab.@global[0].anon_mount='1'
+uci -q set fstab.@global[0].check_fs='1'
+uci -q commit fstab
+exit 0

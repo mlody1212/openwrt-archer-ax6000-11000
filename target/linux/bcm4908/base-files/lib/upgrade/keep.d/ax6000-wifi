@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# /lib/ax6000/wifi-config.sh applies the wireless defaults once and drops this
+# marker. Without it in the backup, every sysupgrade that keeps the settings
+# lost the marker, so the script ran again and reset channel, width and
+# disabled=0 on both radios over what the user had set.
+/etc/ax6000-wifi-configured

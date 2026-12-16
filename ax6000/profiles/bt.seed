@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# Bluetooth 4.1 on the board (BCM20704/CYW20704 on the HS-UART, task #120): kernel side (hci_uart with the BCM
+# protocol, patches 751/752), the chip's patch file and BlueZ. Images for the AX6000 had these only in the build
+# tree's .config (2026-09-29) - a tree set up from the profiles alone would have come without Bluetooth (found
+# 2026-09-30 while setting up the AX11000 tree). Also on the AX11000 (CYW20704, same module).
+# OpenWrt since mid-2026: packages that use input devices (kmod-bluetooth, kmod-hci-uart-bcm, BlueZ, usbutils,
+# libudev-zero) depend on the "input-support" feature gate (package/system/hardware-support) - without it
+# `make defconfig` drops them all silently.
+CONFIG_PACKAGE_input-support=y
+CONFIG_PACKAGE_kmod-bluetooth=y
+CONFIG_PACKAGE_kmod-hci-uart-bcm=y
+CONFIG_PACKAGE_bcm20704-firmware=y
+CONFIG_PACKAGE_bluez-daemon=y
+CONFIG_PACKAGE_bluez-utils=y
+CONFIG_PACKAGE_bluez-utils-extra=y
+CONFIG_PACKAGE_dbus=y

@@ -1,0 +1,11 @@
+# Runner (RDP WL4908) microcode 2.5.0.225304 and prediction tables, from TP-Link's AX6000 v1 GPL code of 2026-11
+# (GPL_AX6000v1.tar.gz): not kept in the firmware repository. Extract them with
+# ax6000/scripts/extract-firmware.py --ax6000-gpl <dir> when working on the Runner.
+a9fce105c1c3b9e4296aa74af34b34009a96a3523cd2f2cb1d9f90758a38c00a  package/firmware/bcm4908-runner-firmware/files/wl4908_runner_fw_a.bin
+a307f93e4dc60ddbfc2ed1010f94c93b8876d7c6d4751703f9436c208b99d273  package/firmware/bcm4908-runner-firmware/files/wl4908_runner_fw_b.bin
+cb352bf3aa98eae6414d7ea80c77897b63bde132a28cec7c0c3c691824602b10  package/firmware/bcm4908-runner-firmware/files/wl4908_runner_fw_c.bin
+e968275c1516411680c6dbbf1cbdffe8087a8670a0aa10822c4f1548ef91f773  package/firmware/bcm4908-runner-firmware/files/wl4908_runner_fw_d.bin
+8b7fd6c65474a0d4fea61efa148c311a6c0c30c9d6c03258055e6d53e04f8982  package/firmware/bcm4908-runner-firmware/files/wl4908_runner_pred_a.bin
+661658de214c2afa446aa14a8024cd5d014b62827c409218085514e7c0a49f86  package/firmware/bcm4908-runner-firmware/files/wl4908_runner_pred_b.bin
+ac9e136b38c6e29d2a104f1d6bf0ad8215101e99f6e06200522d7882e2b53208  package/firmware/bcm4908-runner-firmware/files/wl4908_runner_pred_c.bin
+f022ac8f531ee312787ce2fc5a92981ad394a7fee77e03b7f2ba6434f2f311b9  package/firmware/bcm4908-runner-firmware/files/wl4908_runner_pred_d.bin

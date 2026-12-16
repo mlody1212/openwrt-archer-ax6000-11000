@@ -1,0 +1,16 @@
+{
+	"luci-app-bcm53134": {
+		"description": "Grant access to the BCM53134 LAN5-8 switch configuration",
+		"read": {
+			"uci": [ "bcm53134", "network", "dhcp" ],
+			"file": {
+				"/etc/init.d/bcm53134 reload": [ "exec" ],
+				"/sys/class/net/sw": [ "list" ]
+			}
+		},
+		"write": {
+			"uci": [ "bcm53134" ],
+			"file": { "/etc/init.d/bcm53134 reload": [ "exec" ] }
+		}
+	}
+}

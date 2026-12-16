@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# This unit's MACs (task #119, 2026-09-27) and, since 2026-10-25, its factory
+# WiFi calibration in the radio NVRAM: see /lib/ax6000/wifi-cal.sh.
+#
+# lib/preinit/81_ax6000_wifi_cal does it on every boot, before brcmfmac reads
+# the NVRAM. This only covers a first boot that went without that step; the
+# result then takes effect from the next boot.
+#
+# Always returns 0 (a non-zero exit keeps a uci-defaults script for the next boot).
+
+[ -e /tmp/ax6000-wifi-cal.done ] && exit 0
+[ -r /lib/ax6000/wifi-cal.sh ] && . /lib/ax6000/wifi-cal.sh && wifi_cal_apply
+
+exit 0

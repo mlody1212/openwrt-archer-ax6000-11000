@@ -1,0 +1,94 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] net: dsa: bcm_sf2: BCM4908 DoS filter through sysfs
+
+The switch of the BCM4908 has the DoS filter of the 531xx switches (page
+0x36): frames of the enabled kinds - IP LAND, TCP/UDP with the source port
+as destination port, TCP NULL/XMAS/SYN+FIN scans, short TCP headers, TCP
+fragment errors, fragmented or long ICMP - are dropped at ingress, before
+any forwarding decision, also on their way to the CPU. Broadcom's SDK sets
+it with "ethswctl dosctrl"; mainline has no way to.
+
+Add attribute dos_filter to the switch device on BCM4908: the DOS_CTRL bit
+mask, read and written as a number. On an Archer AX11000 0x377 (all of the
+above but UDP same-port drops, which would take mDNS, NTP and IKE, the SYN
+from a low port check and the ICMP ones) made the router stop answering
+such probes from a LAN port - SYN+FIN, XMAS and NULL with sequence number
+0, TCP same-port - while normal traffic went on.
+
+Sources: the register (page 0x36, DOS_CTRL) and its bits from Broadcom's
+BCM53134S data sheet (53134S-DS109, section 2.15) and bcmmii.h of
+Broadcom's SDK (GPL v2, in the Archer AX6000 GPL source).
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/dsa/bcm_sf2.c
++++ b/drivers/net/dsa/bcm_sf2.c
+@@ -1168,6 +1168,57 @@ static int bcm_sf2_sw_setup(struct dsa_s
+ 	return b53_setup_devlink_resources(ds);
+ }
+ 
++/* DoS filter of the BCM4908's switch: page 0x36, laid out as in the 531xx
++ * switches (Broadcom's SDK sets it with "ethswctl dosctrl"). Frames of the
++ * kinds enabled in DOS_CTRL are dropped at ingress, before any forwarding
++ * decision, also on their way to the CPU: bit 0 MAC DA = SA, 1 IP LAND,
++ * 2/3 TCP/UDP with the source port as destination port, 4/5 TCP NULL and
++ * XMAS scans (sequence number 0), 6 SYN+FIN, 7 SYN from a port below 1024,
++ * 8 short TCP header, 9 TCP fragment error, 10/11 fragmented ICMPv4/v6,
++ * 12/13 long ICMPv4/v6 ping. After a reset only bit 0 is on. With 0x377 an
++ * Archer AX11000 stopped answering such probes from a LAN port while normal
++ * traffic went on; UDP same-port drops would take mDNS, NTP and IKE too.
++ */
++#define SF2_DOS_PAGE		0x36
++#define SF2_DOS_CTRL		0x00
++#define  SF2_DOS_CTRL_MASK	0x3fff		/* bits 13:0 */
++
++static ssize_t dos_filter_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct bcm_sf2_priv *priv = dev_get_drvdata(dev);
++	u32 val = core_readl(priv, SF2_DOS_PAGE << 10 | SF2_DOS_CTRL << 2);
++
++	return sysfs_emit(buf, "0x%04x\n", val & SF2_DOS_CTRL_MASK);
++}
++
++static ssize_t dos_filter_store(struct device *dev,
++				struct device_attribute *attr,
++				const char *buf, size_t count)
++{
++	struct bcm_sf2_priv *priv = dev_get_drvdata(dev);
++	u32 val;
++	int ret;
++
++	ret = kstrtou32(buf, 0, &val);
++	if (ret)
++		return ret;
++	if (val & ~SF2_DOS_CTRL_MASK)
++		return -EINVAL;
++	core_writel(priv, val, SF2_DOS_PAGE << 10 | SF2_DOS_CTRL << 2);
++	return count;
++}
++static DEVICE_ATTR_RW(dos_filter);
++
++static struct attribute *bcm_sf2_dos_attrs[] = {
++	&dev_attr_dos_filter.attr,
++	NULL
++};
++
++static const struct attribute_group bcm_sf2_dos_group = {
++	.attrs = bcm_sf2_dos_attrs,
++};
++
+ static void bcm_sf2_sw_teardown(struct dsa_switch *ds)
+ {
+ 	dsa_devlink_resources_unregister(ds);
+@@ -1657,6 +1708,10 @@ static int bcm_sf2_sw_probe(struct platf
+ 	if (priv->type == BCM4908_DEVICE_ID)
+ 		bcm_sf2_gphy_enable_set(priv->dev->ds, true);
+ 
++	if (priv->type == BCM4908_DEVICE_ID &&
++	    devm_device_add_group(&pdev->dev, &bcm_sf2_dos_group))
++		dev_warn(&pdev->dev, "no dos_filter attribute\n");
++
+ 	return 0;
+ 
+ out_mdio:

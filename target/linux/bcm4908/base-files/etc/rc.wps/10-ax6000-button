@@ -1,0 +1,33 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# WPS button (GPIO23, KEY_WPS_BUTTON) -> uci-configurable action (task #64).
+#
+# /etc/rc.button/wps belongs to wifi-scripts and cannot be replaced without a
+# file conflict, but it walks /etc/rc.wps/* and stops at the FIRST script that
+# succeeds:
+#
+#	for script in /etc/rc.wps/*; do
+#		[ -x "$script" ] || continue
+#		"$script" && break
+#	done
+#
+# So this hooks in ahead of the stock pairing scripts (40-wps_ap, 50-wps_sta) by
+# sorting first, and uses the return value as the handover:
+#   exit 0  - we handled the press, stock WPS is skipped
+#   exit 1  - not configured, stock WPS pairing runs exactly as before
+#
+# That way assigning an action to the WPS button takes it over cleanly, and
+# leaving it alone changes nothing.
+
+. /lib/functions.sh
+config_load buttons
+
+config_get _en  wps enabled 0
+config_get _act wps action  none
+
+[ "$_en" = 1 ] || exit 1
+[ "$_act" = none ] && exit 1
+
+. /etc/rc.button/dispatch wps
+exit 0

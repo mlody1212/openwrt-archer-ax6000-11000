@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# Configurable physical-button actions (tasks #49, #64).
+# The button's action runs when the button is RELEASED.
+#
+#   action:
+#     none          - do nothing
+#     reset         - stock behaviour: short press = reboot, hold >=5s = factory reset
+#     reboot        - reboot on release
+#     wifi          - toggle all wifi radios (physical WiFi on/off)
+#     wifi_on       - enable all radios (idempotent - safe to press twice)
+#     wifi_off      - disable all radios (idempotent)
+#     wifi_restart  - reload wifi, leaving the enabled/disabled state alone
+#     leds          - toggle night mode (all LEDs off), like the dedicated LED button
+#
+# There is deliberately NO "custom shell command" action. One existed and was
+# removed on 2026-08-24: the handler ran `eval` on a string taken from uci, as
+# root, and this router ships with no root password - so that settings field was
+# arbitrary root code execution for anyone who reached LuCI or uci. The fixed
+# list above covers the real uses without it. If something is missing, add a new
+# named action to /etc/rc.button/dispatch rather than re-opening that hole.
+#
+# Handlers read this file live on each press (no reload needed), so an action can
+# be changed and tried out without restarting anything.
+#
+# All four GPIO buttons on this board are listed. There is no fifth: the spec
+# sheet's "Power" is a hardware switch, not a key the SoC can see.
+#
+#   section  button   GPIO  routed by
+#   reset    Reset     26   /etc/rc.button/reset
+#   wifi     WiFi      30   /etc/rc.button/rfkill   (KEY_RFKILL -> "rfkill")
+#   led      LED       22   /etc/hotplug.d/button/30-led-nightmode
+#   wps      WPS       23   /etc/rc.wps/10-ax6000-button
+#
+# The WPS one is special. /etc/rc.button/wps belongs to wifi-scripts and cannot
+# be replaced without a file conflict, but it walks /etc/rc.wps/* and stops at
+# the first script that succeeds. 10-ax6000-button sorts ahead of the stock
+# pairing scripts and returns success only when an action is set here - so with
+# enabled '0' below, WPS pairing behaves exactly as it always did.
+
+config button 'reset'
+	option enabled '1'
+	option action 'reset'
+
+config button 'wifi'
+	option enabled '1'
+	option action 'wifi'
+
+config button 'led'
+	option enabled '1'
+	option action 'leds'
+
+# Off by default: leaving this alone keeps the stock WPS pairing on the button.
+# Setting an action here takes the button over instead.
+config button 'wps'
+	option enabled '0'
+	option action 'none'

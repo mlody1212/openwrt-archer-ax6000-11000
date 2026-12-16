@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# Hold wifi setup until every brcmfmac radio is complete (task #90).
+#
+# brcmfmac registers the wiphy before the primary netdev of that radio. The
+# 10-wifi-detect hook that runs after this one asks netifd to set up ALL
+# radios at once. On the AX6000 both BCM43684s sometimes announce themselves
+# within a few hundred ms of each other; if the event of the first one lands
+# while the second is between wiphy_register() and register_netdev(), netifd
+# finds no interface to reuse on the second phy, asks the driver for a new AP
+# interface instead, the firmware refuses it ("interface_create" -> -52) and
+# that radio stays down until the next reboot (1 of 4 boots with the impl87
+# blob on 2026-09-25). When the netdev is already there, netifd only renames
+# it and never takes that path.
+#
+# So wait until each PCIe device bound to brcmfmac has both its phy and its
+# netdev. The second radio can come up ~10 s after the first, hence 30 s max;
+# a device whose firmware never loads just costs that timeout once.
+
+[ "$ACTION" = "add" ] || exit 0
+[ -d /sys/bus/pci/drivers/brcmfmac ] || exit 0
+
+brcmfmac_complete() {
+	local dev
+
+	for dev in /sys/bus/pci/drivers/brcmfmac/*:*; do
+		[ -d "$dev" ] || continue
+		[ -n "$(ls "$dev/ieee80211" 2>/dev/null)" ] || return 1
+		[ -n "$(ls "$dev/net" 2>/dev/null)" ] || return 1
+	done
+	return 0
+}
+
+waited=0
+until brcmfmac_complete; do
+	if [ $waited -ge 30 ]; then
+		logger -t brcmfmac-wait "radio still without phy/netdev after 30 s"
+		break
+	fi
+	sleep 1
+	waited=$((waited + 1))
+done
+[ $waited -gt 0 ] && logger -t brcmfmac-wait "waited ${waited} s for all radios before wifi setup"

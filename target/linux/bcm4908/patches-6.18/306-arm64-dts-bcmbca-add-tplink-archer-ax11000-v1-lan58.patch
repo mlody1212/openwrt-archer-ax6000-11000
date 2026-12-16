@@ -1,0 +1,51 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sat, 03 Oct 2026 15:50:00 +0200
+Subject: [PATCH] arm64: dts: bcmbca: add TP-Link Archer AX11000 v1 LAN 5-8 build
+
+The LAN 5-8 build of the Archer AX6000 v1 (previous patch) for the AX11000
+v1, whose stock board table wires the BCM53134S the same way: SF2 port 7 on
+RGMII to the 53134 behind sockets 5-8 instead of the 2.5G WAN PHY.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+
+--- a/arch/arm64/boot/dts/broadcom/bcmbca/Makefile
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/Makefile
+@@ -8,6 +8,7 @@ dtb-$(CONFIG_ARCH_BCMBCA) += \
+ 				bcm4908-netgear-raxe500.dtb \
+ 				bcm4908-tplink-archer-ax6000-v1.dtb \
+ 				bcm4908-tplink-archer-ax11000-v1.dtb \
++				bcm4908-tplink-archer-ax11000-v1-lan58.dtb \
+ 				bcm94908.dtb \
+ 				bcm4912-asus-gt-ax6000.dtb \
+ 				bcm94912.dtb \
+--- /dev/null
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-tplink-archer-ax11000-v1-lan58.dts
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
++/*
++ * TP-Link Archer AX11000 v1, LAN 5-8 build (tasks #132, #48): SF2 port 7 on the
++ * BCM53134S behind sockets 5-8 instead of the 2.5G WAN PHY. The stock board table
++ * 94908TP_AX11000 wires the 53134 as on the Archer AX6000 v1 (pseudo-PHY 0x1e,
++ * RGMII with the TX delay on the SoC side), so this is the same change as
++ * bcm4908-tplink-archer-ax6000-v1-lan58.dts, which explains it.
++ */
++
++#include "bcm4908-tplink-archer-ax11000-v1.dts"
++
++/ {
++	model = "TP-Link Archer AX11000 v1 (LAN 5-8)";
++};
++
++&ports {
++	port@7 {
++		phy-mode = "rgmii-txid";
++		/delete-property/ phy-handle;
++		label = "sw";
++
++		fixed-link {
++			speed = <1000>;
++			full-duplex;
++		};
++	};
++};

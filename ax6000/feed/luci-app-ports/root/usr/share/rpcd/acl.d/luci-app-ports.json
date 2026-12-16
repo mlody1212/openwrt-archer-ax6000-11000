@@ -1,0 +1,16 @@
+{
+	"luci-app-ports": {
+		"description": "Grant access to the Ethernet port panel (speed status and forcing)",
+		"read": {
+			"file": {
+				"/usr/sbin/ax6000-ports status": [ "exec" ],
+				"/usr/sbin/ax6000-ports arl": [ "exec" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/sbin/ax6000-ports": [ "exec" ]
+			}
+		}
+	}
+}

@@ -1,0 +1,47 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] watchdog: bcm7038: optionally run from boot and through reboots
+
+The driver registers a stop-on-reboot notifier and leaves the hardware off
+until userspace opens the device. On a TP-Link Archer AX6000 (BCM4908) a
+reboot hung and the router stayed dead until its power was cut: the watchdog
+had been stopped before the drivers shut down, and after the reset nothing
+starts it before procd does, several seconds into the boot.
+
+With "brcm,start-at-boot" in the device tree, start the watchdog at probe and
+mark it running, so the watchdog core keeps it alive until userspace takes
+over, and do not stop it on reboot. Print the rate and timeout in use.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/watchdog/bcm7038_wdt.c
++++ b/drivers/watchdog/bcm7038_wdt.c
+@@ -168,13 +168,27 @@ static int bcm7038_wdt_probe(struct plat
+ 	wdt->wdd.parent		= dev;
+ 	watchdog_set_drvdata(&wdt->wdd, wdt);
+ 
+-	watchdog_stop_on_reboot(&wdt->wdd);
++	/*
++	 * "brcm,start-at-boot": run from probe on (the watchdog core pings it
++	 * until userspace opens the device) and keep running through a reboot.
++	 * Without it a hang while the drivers shut down, in the reset itself or
++	 * before userspace opens the watchdog leaves the board dead until its
++	 * power is cut (TP-Link Archer AX6000, BCM4908).
++	 */
++	if (of_property_read_bool(dev->of_node, "brcm,start-at-boot")) {
++		bcm7038_wdt_start(&wdt->wdd);
++		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
++	} else {
++		watchdog_stop_on_reboot(&wdt->wdd);
++	}
+ 	watchdog_stop_on_unregister(&wdt->wdd);
+ 	err = devm_watchdog_register_device(dev, &wdt->wdd);
+ 	if (err)
+ 		return err;
+ 
+-	dev_info(dev, "Registered BCM7038 Watchdog\n");
++	dev_info(dev, "Registered BCM7038 Watchdog (%u Hz, %u s%s)\n", wdt->rate,
++		 wdt->wdd.timeout,
++		 watchdog_hw_running(&wdt->wdd) ? ", running from boot" : "");
+ 
+ 	return 0;
+ }

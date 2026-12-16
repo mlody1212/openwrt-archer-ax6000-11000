@@ -1,0 +1,14 @@
+{
+	"admin/system/buttons": {
+		"title": "Buttons",
+		"order": 55,
+		"action": {
+			"type": "view",
+			"path": "buttons"
+		},
+		"depends": {
+			"acl": [ "luci-app-buttons" ],
+			"uci": { "buttons": true }
+		}
+	}
+}

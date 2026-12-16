@@ -1,0 +1,125 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# AX6000 only (see /usr/bin/led-ax6000)
+[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = "tplink,archer-ax6000-v1" ] || exit 0
+# led-monitor — ties the AX6000 status LED to system state.
+#   boot(loading anim) -> checking(orange, brief) -> online(blue) / no-internet(red)
+#   /tmp/led_error present (temp/watchdog/any fault) -> error(red blink), overrides all.
+#   SoC temp >= temp_alert (C) also raises /tmp/led_error (overtemp -> red blink).
+# Re-evaluates every INTERVAL s; only re-writes the LED on state change (checking is
+# flashed briefly on transitions so it is informative, not annoying).
+
+INTERVAL="$(uci -q get ledcenter.globals.interval)"; [ -z "$INTERVAL" ] && INTERVAL=20
+HOSTS="$(uci -q get ledcenter.globals.check_hosts)"; [ -z "$HOSTS" ] && HOSTS="1.1.1.1 8.8.8.8"
+TEMP_ALERT="$(uci -q get ledcenter.globals.temp_alert)"; [ -z "$TEMP_ALERT" ] && TEMP_ALERT=100
+
+# led-ax6000 called by anyone else (the WAN hotplug, a preview on the LuCI LED page,
+# the night-mode button) leaves /tmp/led_force_recheck behind; this marks our own calls
+export LED_FROM_MONITOR=1
+
+# Locate the SoC temperature (bcm4908_pvtmon hwmon); stays empty if driver is absent.
+SOC_TEMP=""
+for h in /sys/class/hwmon/hwmon*; do
+	[ -r "$h/name" ] || continue
+	if [ "$(cat "$h/name" 2>/dev/null)" = "bcm4908_pvtmon" ]; then
+		SOC_TEMP="$h/temp1_input"; break
+	fi
+done
+
+internet_up() {
+	local h
+	for h in $HOSTS; do
+		ping -c1 -W2 "$h" >/dev/null 2>&1 && return 0
+	done
+	return 1
+}
+
+# led_nap - sleep between polls, but react FAST to WAN cable events (task #50).
+# The WAN ifup/ifdown hotplug drops /tmp/led_force_recheck; when present we switch
+# to a short 2s poll for a ~40s window so the LED settles to blue (or red) within a
+# couple of seconds of the link/internet recovering, instead of waiting a full
+# INTERVAL (up to 20s) - which is what left the LED STUCK on orange after a re-plug.
+#
+# The nudge also means that somebody else has written the LED (the hotplug shows
+# orange on every ifup), so what this loop wrote last is no longer on it: prev is
+# forgotten and the next pass writes the state again even when it did not change.
+# Without that the LED stayed ORANGE after every boot (2026-10-03): wan comes up,
+# the loop shows blue, a few seconds later wan6 (DHCPv6-PD) comes up, the hotplug
+# shows orange - and the loop, still "ok", never wrote blue again.
+led_fast=0
+led_nap() {
+	if [ -f /tmp/led_force_recheck ]; then
+		rm -f /tmp/led_force_recheck
+		led_fast=20
+		prev=""
+	fi
+	if [ "$led_fast" -gt 0 ]; then
+		led_fast=$((led_fast - 1))
+		sleep 2
+	else
+		sleep "$INTERVAL"
+	fi
+}
+
+# The state shown right now, for the LuCI LED page: boot, ok, nointernet,
+# error. Written only when it changes, and then also logged (one line per change,
+# so the system log - and the long-run logger - tell what the LED showed when).
+STATE=/tmp/led_state
+
+show() {	# <state>: put it on the LED, note a change
+	led-ax6000 "$1"
+	if [ "$(cat "$STATE" 2>/dev/null)" != "$1" ]; then
+		echo "$1" > "$STATE"
+		logger -t led-monitor "LED: $1"
+	fi
+}
+
+# boot / firmware-loading animation
+show boot
+sleep 5
+
+prev=""
+temp_err=0
+while :; do
+	# --- overtemp watch: raise /tmp/led_error when the SoC gets too hot ---
+	if [ -n "$SOC_TEMP" ] && [ -r "$SOC_TEMP" ]; then
+		t="$(cat "$SOC_TEMP" 2>/dev/null)"
+		if [ -n "$t" ] && [ "$t" -ge "$((TEMP_ALERT * 1000))" ]; then
+			[ "$temp_err" = 1 ] || logger -t led-monitor "SoC ${t} mC >= ${TEMP_ALERT}C -> LED alert"
+			echo "overtemp: SoC ${t} mC (limit ${TEMP_ALERT}C)" > /tmp/led_error
+			temp_err=1
+		else
+			# temp OK: clear a stale overtemp alert. Content-matched (not the
+			# in-memory temp_err flag) so it also survives a daemon restart, and
+			# never touches a non-overtemp error raised by something else.
+			if [ -f /tmp/led_error ] && grep -q '^overtemp:' /tmp/led_error 2>/dev/null; then
+				rm -f /tmp/led_error
+			fi
+			temp_err=0
+		fi
+	fi
+
+	if [ -f /tmp/led_error ]; then
+		[ "$prev" != "error" ] && show error
+		prev=error
+		led_nap
+		continue
+	fi
+
+	if internet_up; then
+		st=ok
+	else
+		st=nointernet
+	fi
+
+	if [ "$st" != "$prev" ]; then
+		# brief "checking" flash on transition, then settle
+		led-ax6000 checking
+		sleep 1
+		show "$st"
+		prev="$st"
+	fi
+
+	led_nap
+done

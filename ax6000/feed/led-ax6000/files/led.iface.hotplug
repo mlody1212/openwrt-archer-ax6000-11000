@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# AX6000 LED: nudge the monitor on WAN interface events (faster than the poll loop).
+#
+# FIXED (task #50): the WAN LED used to get STUCK on orange after a cable re-plug
+# (unplug -> RED; re-plug -> ORANGE and it stayed orange up to a full poll INTERVAL,
+# ~20s, before led-monitor re-checked internet and went BLUE). We now drop a
+# /tmp/led_force_recheck signal here on every WAN event; led-monitor's led_nap()
+# picks it up and switches to a fast 2s poll window so the LED settles to blue (or
+# red) within ~2s of the link/internet actually recovering.
+#
+# FIXED 2026-10-03: the orange shown here stuck for good when the internet state
+# did not change - at every boot wan6 comes up a few seconds after wan, when the
+# monitor already shows blue. The nudge now also makes the monitor write its state
+# again (led_nap() forgets what it wrote last).
+[ "$INTERFACE" = "wan" ] || [ "$INTERFACE" = "wan6" ] || return 0
+case "$ACTION" in
+	ifup)		/usr/bin/led-ax6000 checking; : > /tmp/led_force_recheck ;;
+	ifdown)		/usr/bin/led-ax6000 nointernet; : > /tmp/led_force_recheck ;;
+esac

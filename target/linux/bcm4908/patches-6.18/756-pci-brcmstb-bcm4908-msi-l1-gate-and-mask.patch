@@ -1,0 +1,161 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Tue, 29 Sep 2026 21:45:00 +0200
+Subject: [PATCH] PCI: brcmstb: let MSIs reach the CPU on BCM4908, and mask
+ them in the MSI block
+
+On BCM4908 the PCIe core has a level-1 interrupt controller, CPU_INTR1 at
+0x9400, between the MSI block and the GIC line. It comes out of reset
+with everything masked, and nothing in pcie-brcmstb opens it, so an MSI
+could never reach the CPU, whatever the MSI block latched (CPU_INTR1
+mask status 0x3ff on the Archer AX6000 v1). Broadcom's driver (pcie-bcm963xx.c, "Enable
+MSI interrupt at L1 Intr1 controller") writes its mask-clear register
+when it sets up MSI: bit 9 (the MSI block) on core revisions from 3.3,
+bit 5 (INTR2_CPU, which carries the MSIs before that) on older ones; the
+STB cores have no such stage. Do the same on BCM4908 when the register
+window reaches it (0xa000, as in Broadcom's device tree).
+
+Mask MSIs in the MSI block as well. The only mask so far was the PCI
+level one, which does nothing for endpoints without per-vector mask bits
+- the BCM43684 is one ("Maskable-") - so disable_irq() could not stop a
+vector at all. The block's MASK_SET/MASK_CLR registers do it per vector,
+and the status bit keeps latching while masked, so the line fires again
+on unmask and nothing is lost. MSI_FLAG_PCI_MSI_MASK_PARENT hands mask
+and unmask to the block; the PCI level mask is left to startup and
+shutdown.
+
+And clear a latched vector that nobody owns: nobody else will ack it,
+and with a level parent line the chained handler would run forever.
+
+Checked on the Archer AX6000 v1 (hardware revision 3.4, MSI data
+0xffe06540): with CPU_INTR1 bit 9 unmasked by hand for 3 s there was no
+interrupt storm; the brcmfmac side that makes the BCM43684 send MSIs at
+all is the next patch.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/pci/controller/pcie-brcmstb.c
++++ b/drivers/pci/controller/pcie-brcmstb.c
+@@ -156,6 +156,15 @@
+ #define  MSI_INT_MASK_SET		0x10
+ #define  MSI_INT_MASK_CLR		0x14
+ 
++/*
++ * BCM4908: the core's level-1 interrupt controller, between the MSI block and
++ * the GIC line. Masked from reset; the STB cores have no such stage.
++ */
++#define PCIE_CPU_INTR1_BASE		0x9400
++#define  CPU_INTR1_MASK_CLR		0xc
++#define  CPU_INTR1_PCIE_INTR2_INTR	BIT(5)	/* INTR2_CPU: legacy MSIs */
++#define  CPU_INTR1_PCIE_MSI_INTR	BIT(9)	/* MSI_INTR2 */
++
+ #define  PCIE_RGR1_SW_INIT_1_PERST_MASK			0x1
+ #define  PCIE_RGR1_SW_INIT_1_PERST_SHIFT		0x0
+ 
+@@ -282,6 +291,9 @@ struct brcm_msi {
+ 	int			nr; /* No. of MSI available, depends on chip */
+ 	/* This is the base pointer for interrupt status/set/clr regs */
+ 	void __iomem		*intr_base;
++	/* BCM4908: CPU_INTR1 mask-clear register, NULL elsewhere */
++	void __iomem		*l1_mask_clr;
++	u32			l1_bit;
+ };
+ 
+ /* Internal PCIe Host Controller Information.*/
+@@ -470,8 +482,13 @@ static void brcm_pcie_set_outbound_win(s
+ 	writel(tmp, pcie->base + PCIE_MEM_WIN0_LIMIT_HI(win));
+ }
+ 
++/*
++ * Mask an MSI in the MSI block (brcm_msi_bottom_irq_chip): endpoints without
++ * per-vector masking make the PCI level mask a no-op.
++ */
+ #define BRCM_MSI_FLAGS_REQUIRED (MSI_FLAG_USE_DEF_DOM_OPS	| \
+ 				 MSI_FLAG_USE_DEF_CHIP_OPS	| \
++				 MSI_FLAG_PCI_MSI_MASK_PARENT	| \
+ 				 MSI_FLAG_NO_AFFINITY)
+ 
+ #define BRCM_MSI_FLAGS_SUPPORTED (MSI_GENERIC_FLAGS_MASK	| \
+@@ -581,8 +598,15 @@ static void brcm_pcie_msi_isr(struct irq
+ 	for_each_set_bit(bit, &status, msi->nr) {
+ 		int ret;
+ 		ret = generic_handle_domain_irq(msi->inner_domain, bit);
+-		if (ret)
++		if (ret) {
++			/*
++			 * Nobody owns this vector, so nobody will ack it; the
++			 * latched bit would keep the parent line asserted.
++			 */
++			writel(BIT(bit + msi->legacy_shift),
++			       msi->intr_base + MSI_INT_CLR);
+ 			dev_dbg(dev, "unexpected MSI\n");
++		}
+ 	}
+ 
+ 	chained_irq_exit(chip, desc);
+@@ -605,11 +629,33 @@ static void brcm_msi_ack_irq(struct irq_
+ 	writel(1 << shift_amt, msi->intr_base + MSI_INT_CLR);
+ }
+ 
++/*
++ * Endpoints without per-vector masking ("Maskable-") make pci_msi_mask_irq() a
++ * no-op, so mask in the MSI block instead. The status bit still latches while
++ * masked, and the line fires on unmask: nothing is lost.
++ */
++static void brcm_msi_mask_irq(struct irq_data *data)
++{
++	struct brcm_msi *msi = irq_data_get_irq_chip_data(data);
++
++	writel(BIT(data->hwirq + msi->legacy_shift),
++	       msi->intr_base + MSI_INT_MASK_SET);
++}
++
++static void brcm_msi_unmask_irq(struct irq_data *data)
++{
++	struct brcm_msi *msi = irq_data_get_irq_chip_data(data);
++
++	writel(BIT(data->hwirq + msi->legacy_shift),
++	       msi->intr_base + MSI_INT_MASK_CLR);
++}
+ 
+ static struct irq_chip brcm_msi_bottom_irq_chip = {
+ 	.name			= "BRCM STB MSI",
+ 	.irq_compose_msi_msg	= brcm_msi_compose_msi_msg,
+ 	.irq_ack                = brcm_msi_ack_irq,
++	.irq_mask		= brcm_msi_mask_irq,
++	.irq_unmask		= brcm_msi_unmask_irq,
+ };
+ 
+ static int brcm_msi_alloc(struct brcm_msi *msi, unsigned int nr_irqs)
+@@ -718,6 +764,9 @@ static void brcm_msi_set_regs(struct brc
+ 
+ 	val = msi->legacy ? PCIE_MISC_MSI_DATA_CONFIG_VAL_8 : PCIE_MISC_MSI_DATA_CONFIG_VAL_32;
+ 	writel(val, msi->base + PCIE_MISC_MSI_DATA_CONFIG);
++
++	if (msi->l1_mask_clr)
++		writel(msi->l1_bit, msi->l1_mask_clr);
+ }
+ 
+ static int brcm_pcie_enable_msi(struct brcm_pcie *pcie)
+@@ -760,6 +809,22 @@ static int brcm_pcie_enable_msi(struct b
+ 		msi->legacy_shift = 0;
+ 	}
+ 
++	if (pcie->cfg->soc_base == BCM4908) {
++		struct resource *res;
++
++		res = platform_get_resource(to_platform_device(dev),
++					    IORESOURCE_MEM, 0);
++		if (res && resource_size(res) >= PCIE_CPU_INTR1_BASE +
++						 CPU_INTR1_MASK_CLR + 4) {
++			msi->l1_mask_clr = msi->base + PCIE_CPU_INTR1_BASE +
++					   CPU_INTR1_MASK_CLR;
++			msi->l1_bit = msi->legacy ? CPU_INTR1_PCIE_INTR2_INTR :
++						    CPU_INTR1_PCIE_MSI_INTR;
++		} else {
++			dev_warn(dev, "registers end before CPU_INTR1, MSIs will not reach the CPU\n");
++		}
++	}
++
+ 	ret = brcm_allocate_domains(msi);
+ 	if (ret)
+ 		return ret;
