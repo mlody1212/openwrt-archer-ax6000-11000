@@ -1,7 +1,7 @@
 # TP-Link Archer AX6000 v1 and Archer AX11000 v1 (Broadcom BCM4908) - OpenWrt port
 
 This repository is upstream OpenWrt (main of 15 December 2026, Linux 6.18.67) with a port to the TP-Link Archer
-AX6000 v1 and Archer AX11000 v1 on top, in one commit. It is the latest reasonably stable state of the port. It holds
+AX6000 v1 and Archer AX11000 v1 on top. It is the latest reasonably stable state of the port. It holds
 source code only: no images, and no vendor firmware, which is proprietary (Broadcom, TP-Link, Netgear) and comes from
 the vendors' own downloads (`ax6000/FIRMWARE.md`).
 
@@ -101,7 +101,7 @@ every build makes three images for each board:
 
 - `...-tplink_archer-ax6000-v1-squashfs.bin`: the 2.5G WAN and LAN sockets 1-4; sockets 5-8 carry no traffic.
 - `...-tplink_archer-ax6000-v1-lan58-squashfs.bin`: LAN sockets 1-8, with 5-8 as one switched group (per-port VLANs
-  on the LuCI page "BCM53134"); the WAN moves to socket 1, at 1 Gb/s. Not tested on hardware yet.
+  in LuCI under Network, "Switch LAN5-8 (53134)"); the WAN moves to socket 1, at 1 Gb/s. Not tested on hardware yet.
 - `...-tplink_archer-ax6000-v1-lan58dsa-squashfs.bin`: the same, with sockets 5-8 as separate ports `lan5`-`lan8`.
   Tested briefly on an earlier version.
 
