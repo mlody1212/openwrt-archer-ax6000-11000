@@ -1,0 +1,14 @@
+getopt() returns int; with "char c" the -1 test never matches on hosts where
+char is unsigned (arm64, e.g. Apple Silicon), and bcm4908kernel loops forever.
+
+--- a/src/bcm4908kernel.c
++++ b/src/bcm4908kernel.c
+@@ -49,7 +49,7 @@ int main(int argc, char **argv) {
+ 	size_t length;
+ 	size_t bytes;
+ 	int err = 0;
+-	char c;
++	int c;
+ 
+ 	if (argc >= 2 && !strcmp(argv[1], "-h")) {
+ 		usage();
