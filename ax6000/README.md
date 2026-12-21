@@ -120,7 +120,7 @@ The first time, and to recover a router, flash it from the bootloader (CFE) over
 LAN sockets 1-4), unplug the router's power, hold Reset, plug the power back in and let Reset go after 5-10 seconds:
 the CFE fetches the file and writes it. Later images can go in with `sysupgrade` from OpenWrt.
 
-First boot: 192.168.1.1 (Archer AX11000 v1: 192.168.2.1), root without a password, Wi-Fi off until a key is set.
+First boot: 192.168.1.1 (Archer AX11000 v1: 192.168.2.1), root without a password, Wi-Fi off. To turn it on, set a key first (Network > Wireless > Edit), then press Enable.
 
 ## Wi-Fi country
 

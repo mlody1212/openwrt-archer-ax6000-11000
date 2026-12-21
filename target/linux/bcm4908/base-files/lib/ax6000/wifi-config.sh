@@ -273,6 +273,10 @@ for r in $radios; do
 		uci -q set "wireless.$ap.disabled=0"
 	else
 		uci -q set "wireless.$ap.disabled=1"
+		# The Enable button of LuCI only removes "disabled", and with encryption
+		# "none" that starts an open network. With WPA2 and no key it comes up, but
+		# nobody can join; an open network takes choosing "none" on purpose.
+		uci -q set "wireless.$ap.encryption=psk2"
 	fi
 	# Smart Connect (task #66): both radios get the SAME SSID, so a client sees one
 	# network and picks the band itself - this is what the stock firmware does and
