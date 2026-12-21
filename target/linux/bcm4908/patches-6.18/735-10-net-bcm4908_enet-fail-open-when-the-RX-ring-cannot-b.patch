@@ -1,0 +1,49 @@
+From 5d9c4667ff53232acf507c761ae4130b85106386 Mon Sep 17 00:00:00 2001
+From: Kordian Chmielewski <kudzo51@gmail.com>
+Date: Thu, 10 Dec 2026 21:58:21 +0100
+Subject: [PATCH 1/2] net: bcm4908_enet: fail open() when the RX ring cannot be
+ filled
+
+bcm4908_enet_open() ignores the return value of bcm4908_enet_dma_init().
+When an RX buffer cannot be allocated or mapped, bcm4908_enet_dma_init()
+unmaps and frees the buffers it has already put in the ring and returns
+before bcm4908_enet_dma_ring_init(), but open() goes on. It enables the
+DMA and the RX channel with the descriptor base that
+bcm4908_enet_dma_reset() has just set to 0. The descriptors armed before
+the failure still hold the bus addresses of the freed buffers, and every
+slot of the ring is left without a buffer, so NAPI would pass NULL to
+build_skb() or skb_free_frag() for any descriptor it finds completed.
+
+Free the IRQs and return the error instead.
+
+Fixes: 4feffeadbcb2 ("net: broadcom: bcm4908enet: add BCM4908 controller driver")
+Reviewed-by: Florian Fainelli <florian.fainelli@broadcom.com>
+Signed-off-by: Kordian Chmielewski <kudzo51@gmail.com>
+Link: https://patch.msgid.link/20261210205822.701768-2-kudzo51@gmail.com
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+---
+ drivers/net/ethernet/broadcom/bcm4908_enet.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/ethernet/broadcom/bcm4908_enet.c b/drivers/net/ethernet/broadcom/bcm4908_enet.c
+index f42ad45a47ea..21b228c197b1 100644
+--- a/drivers/net/ethernet/broadcom/bcm4908_enet.c
++++ b/drivers/net/ethernet/broadcom/bcm4908_enet.c
+@@ -528,7 +528,13 @@ static int bcm4908_enet_open(struct net_device *netdev)
+ 
+ 	bcm4908_enet_gmac_init(enet);
+ 	bcm4908_enet_dma_reset(enet);
+-	bcm4908_enet_dma_init(enet);
++	err = bcm4908_enet_dma_init(enet);
++	if (err) {
++		if (enet->irq_tx > 0)
++			free_irq(enet->irq_tx, enet);
++		free_irq(netdev->irq, enet);
++		return err;
++	}
+ 
+ 	enet_umac_set(enet, UMAC_CMD, CMD_TX_EN | CMD_RX_EN);
+ 
+-- 
+2.56.1
+

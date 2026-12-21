@@ -1,0 +1,77 @@
+From 74bda58cc883847950dd3b9d095d5fc140c45691 Mon Sep 17 00:00:00 2001
+From: Kordian Chmielewski <kudzo51@gmail.com>
+Date: Thu, 10 Dec 2026 21:58:22 +0100
+Subject: [PATCH 2/2] net: bcm4908_enet: use netdev_alloc_frag() when open()
+ fills the RX ring
+
+bcm4908_enet_dma_alloc_rx_buf() allocates the RX buffers with
+napi_alloc_frag(), which takes them from a per-CPU cache meant for
+softirq context. NAPI calls it that way, but open() fills the whole ring
+through bcm4908_enet_dma_init() in process context with BH enabled, so
+a softirq that allocates from the same cache on the same CPU can
+interrupt an allocation. With lockdep, the lockdep_assert_in_softirq()
+of local_lock_nested_bh() in __napi_alloc_frag_align() also warns about
+such a call.
+
+Let the callers say whether they run in NAPI, and use netdev_alloc_frag()
+when open() fills the ring, as bcm63xx_enet does. Called from open(),
+netdev_alloc_frag() disables BH around each allocation.
+
+Fixes: 3a1cc23a75ab ("net: broadcom: bcm4908_enet: use build_skb()")
+Suggested-by: Florian Fainelli <florian.fainelli@broadcom.com>
+Signed-off-by: Kordian Chmielewski <kudzo51@gmail.com>
+Reviewed-by: Florian Fainelli <florian.fainelli@broadcom.com>
+Link: https://patch.msgid.link/20261210205822.701768-3-kudzo51@gmail.com
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+---
+ drivers/net/ethernet/broadcom/bcm4908_enet.c | 13 +++++++++----
+ 1 file changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/net/ethernet/broadcom/bcm4908_enet.c b/drivers/net/ethernet/broadcom/bcm4908_enet.c
+index 21b228c197b1..124f15a5adaa 100644
+--- a/drivers/net/ethernet/broadcom/bcm4908_enet.c
++++ b/drivers/net/ethernet/broadcom/bcm4908_enet.c
+@@ -284,7 +284,7 @@ static void bcm4908_enet_dma_rx_desc_arm(struct bcm4908_enet *enet,
+ }
+ 
+ static int bcm4908_enet_dma_alloc_rx_buf(struct bcm4908_enet *enet,
+-					 unsigned int idx)
++					 unsigned int idx, bool napi_mode)
+ {
+ 	struct bcm4908_enet_dma_ring_slot *slot = &enet->rx_ring.slots[idx];
+ 	struct device *dev = enet->dev;
+@@ -292,7 +292,10 @@ static int bcm4908_enet_dma_alloc_rx_buf(struct bcm4908_enet *enet,
+ 	void *buf;
+ 	int err;
+ 
+-	buf = napi_alloc_frag(ENET_RX_SKB_BUF_ALLOC_SIZE);
++	if (napi_mode)
++		buf = napi_alloc_frag(ENET_RX_SKB_BUF_ALLOC_SIZE);
++	else
++		buf = netdev_alloc_frag(ENET_RX_SKB_BUF_ALLOC_SIZE);
+ 	if (!buf)
+ 		return -ENOMEM;
+ 
+@@ -377,7 +380,7 @@ static int bcm4908_enet_dma_init(struct bcm4908_enet *enet)
+ 	int i;
+ 
+ 	for (i = 0; i < rx_ring->length; i++) {
+-		err = bcm4908_enet_dma_alloc_rx_buf(enet, i);
++		err = bcm4908_enet_dma_alloc_rx_buf(enet, i, false);
+ 		if (err) {
+ 			dev_err(dev, "Failed to alloc RX buffer: %d\n", err);
+ 			bcm4908_enet_dma_uninit(enet);
+@@ -707,7 +710,9 @@ static int bcm4908_enet_poll_rx(struct napi_struct *napi, int weight)
+ 		slot = enet->rx_ring.slots[enet->rx_ring.read_idx];
+ 
+ 		/* Provide new buffer before unpinning the old one */
+-		err = bcm4908_enet_dma_alloc_rx_buf(enet, enet->rx_ring.read_idx);
++		err = bcm4908_enet_dma_alloc_rx_buf(enet,
++						    enet->rx_ring.read_idx,
++						    true);
+ 		if (err) {
+ 			/* Drop the frame and give its buffer back to the DMA */
+ 			bcm4908_enet_dma_rx_desc_arm(enet,
+-- 
+2.56.1
+

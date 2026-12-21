@@ -21,7 +21,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
 
 --- a/drivers/net/ethernet/broadcom/bcm4908_enet.c
 +++ b/drivers/net/ethernet/broadcom/bcm4908_enet.c
-@@ -753,12 +753,21 @@ static int bcm4908_enet_poll_rx(struct n
+@@ -778,12 +778,21 @@ static int bcm4908_enet_poll_rx(struct n
  
  		len = (ctl & DMA_CTL_LEN_DESC_BUFLENGTH) >> DMA_CTL_LEN_DESC_BUFLENGTH_SHIFT;
  

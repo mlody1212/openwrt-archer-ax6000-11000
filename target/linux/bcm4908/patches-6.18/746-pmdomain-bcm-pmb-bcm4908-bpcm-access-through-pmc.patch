@@ -45,6 +45,14 @@ pcie1 and USB zones -> 0x2c001904 / 0x2c001900 (on), pcie2 -> 0xca481004
 
 The board DTS gets the mailbox region, reg <0x201800 0x800> (PMC + 0x1800).
 
+The Archer AX11000 v1, the same SoC with three BCM43684 on PCIe, gets the
+same second region in its device tree (until 17 Dec 2026 only the
+AX6000 v1 had it).
+
+On the AX11000 v1 on 17 Dec 2026: "BPCM access through the PMC mailbox
+(PMC 4908 rev 0x1a4a)" at each of the 5 boots checked, all three radios
+up, no warning.
+
 Signed-off-by: mlody1212 <kudzo51@gmail.com>
 ---
 --- a/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-tplink-archer-ax6000-v1.dts
@@ -344,3 +352,22 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
 +int bcm_pmb_get_pvt(unsigned int sel, u32 *raw);
 +
  #endif /* __BCM63XX_PMB_H */
+--- a/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-tplink-archer-ax11000-v1.dts
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-tplink-archer-ax11000-v1.dts
+@@ -119,6 +119,16 @@
+ 	status = "okay";
+ };
+ 
++/*
++ * The PMC's mailbox (its DQM block, PMC + 0x1800) as a second region of the
++ * PMB node, as on the AX6000 v1: the PMC firmware that CFE starts keeps both
++ * PMB masters busy with its AVS loop, and with the mailbox bcm-pmb asks the PMC
++ * for every BPCM access instead of racing it (task #125).
++ */
++&pmb {
++	reg = <0x2800c0 0x40>, <0x201800 0x800>;
++};
++
+ /* PCIe0/1: the two BCM43684 WiFi chips (5 GHz on pcie0, 2.4 GHz on pcie1).
+  * PERST# is the MISC pcie_reset controller, which pcie-brcmstb only uses under
+  * the name "perst" (mainline's bcm4908.dtsi calls it "pcie"), and each

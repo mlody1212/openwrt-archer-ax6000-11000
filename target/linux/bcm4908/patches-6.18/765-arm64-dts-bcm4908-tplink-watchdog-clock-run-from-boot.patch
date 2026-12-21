@@ -4,7 +4,11 @@ Subject: [PATCH] arm64: dts: bcm4908: tplink: watchdog clock, run from boot
 The BCM4908 watchdog counts the 50 MHz peripheral clock (FPERIPH_WD in the
 Broadcom SDK). Without a clock the driver assumes 27 MHz, so every timeout
 came out 46 % short (procd's 30 s were about 16 s). Give it periph_clk and run
-it from boot and through reboots on the Archer AX6000.
+it from boot and through reboots on the Archer AX6000 v1 and AX11000 v1 (the
+AX11000 had neither until 17 Dec 2026).
+
+On the AX11000 v1 on 17 Dec 2026 the driver reports "50000000 Hz, 30 s,
+running from boot"; before, "27000000 Hz, 30 s".
 
 Signed-off-by: mlody1212 <kudzo51@gmail.com>
 ---
@@ -19,6 +23,23 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
 + * SDK); without it the driver assumes 27 MHz and every timeout comes out 46 %
 + * short. Run it from boot and through reboots: a hang during a reboot left
 + * the router dead until its power was cut.
++ */
++&twd {
++	watchdog@28 {
++		clocks = <&periph_clk>;
++		brcm,start-at-boot;
++	};
++};
+--- a/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-tplink-archer-ax11000-v1.dts
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-tplink-archer-ax11000-v1.dts
+@@ -479,3 +479,14 @@
+ 		reg = <0x280100 0x40>;
+ 	};
+ };
++
++/* The watchdog counts the 50 MHz peripheral clock (FPERIPH_WD in the Broadcom
++ * SDK); without it the driver assumes 27 MHz and every timeout comes out 46 %
++ * short. Run it from boot and through reboots, as on the AX6000 v1.
 + */
 +&twd {
 +	watchdog@28 {

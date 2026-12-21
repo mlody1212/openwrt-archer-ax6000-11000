@@ -1,0 +1,72 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] net: bcm4908_enet: a failed reopen leaves the interface closed
+
+The restart after a TX timeout (735-12) and a change of the ring sizes
+(736) call bcm4908_enet_stop() and bcm4908_enet_open() while the
+interface stays up. Since open() fails when the RX ring cannot be filled
+(735-10, from net-next), such a reopen can fail: open() has then freed
+the IRQs and the RX buffers, and the NAPI instances stay disabled from
+the stop. When the interface is set down next, bcm4908_enet_stop() would
+call napi_disable() on them again, which waits for good under the RTNL
+lock, and free_irq() on IRQs already freed.
+
+open() now marks the interface opened and stop() does nothing when it is
+not, so setting the interface down after a failed reopen just closes it,
+and setting it up again opens it anew. The restart says so in its error
+message.
+
+Tested on an Archer AX6000 v1 on 17 Dec 2026 with a test-only knob that
+makes every 150th RX buffer allocation fail: in 5 rounds "ethtool -G eth0
+rx 512" failed with -ENOMEM and left eth0 up without its IRQs, "ip link
+set eth0 down" then returned within 50 ms, and setting it up again opened
+it as usual. Five ring size changes and ten down/up cycles without the
+knob: no error.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/ethernet/broadcom/bcm4908_enet.c
++++ b/drivers/net/ethernet/broadcom/bcm4908_enet.c
+@@ -89,6 +89,8 @@ struct bcm4908_enet {
+ 	struct bcm4908_enet_dma_ring rx_ring;
+ 
+ 	struct work_struct reset_work;
++	/* set by open(), cleared by stop(); see bcm4908_enet_stop() */
++	bool opened;
+ };
+ 
+ /***
+@@ -559,6 +561,7 @@ static int bcm4908_enet_open(struct net_
+ 	netif_start_queue(netdev);
+ 	bcm4908_enet_dma_ring_intrs_ack(enet, rx_ring);
+ 	bcm4908_enet_dma_ring_intrs_on(enet, rx_ring);
++	enet->opened = true;
+ 
+ 	return 0;
+ }
+@@ -589,6 +592,17 @@ static int bcm4908_enet_stop(struct net_
+ 	struct bcm4908_enet_dma_ring *rx_ring = &enet->rx_ring;
+ 	int rx_err;
+ 
++	/* The restart after a TX timeout and a change of the ring sizes stop
++	 * the interface and open it again while it stays up. When that open()
++	 * fails, it has freed the IRQs and the RX buffers and left the NAPI
++	 * instances disabled, so there is nothing to stop: a second
++	 * napi_disable() would wait for good, under the RTNL lock. Setting the
++	 * interface down and up again opens it anew.
++	 */
++	if (!enet->opened)
++		return 0;
++	enet->opened = false;
++
+ 	netif_stop_queue(netdev);
+ 	netif_carrier_off(netdev);
+ 	napi_disable(&rx_ring->napi);
+@@ -623,7 +637,7 @@ static void bcm4908_enet_reset_work(stru
+ 	if (netif_running(netdev)) {
+ 		bcm4908_enet_stop(netdev);
+ 		if (bcm4908_enet_open(netdev))
+-			netdev_err(netdev, "Failed to restart after TX timeout\n");
++			netdev_err(netdev, "Failed to restart after TX timeout, closed until set down and up\n");
+ 	}
+ 	rtnl_unlock();
+ }

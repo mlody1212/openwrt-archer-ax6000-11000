@@ -31,7 +31,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  
  #define ENET_DMA_INT_DEFAULTS			(ENET_DMA_CH_CFG_INT_DONE | \
  						 ENET_DMA_CH_CFG_INT_NO_DESC | \
-@@ -208,22 +210,26 @@ static void bcm4908_enet_dma_free(struct
+@@ -210,22 +212,26 @@ static void bcm4908_enet_dma_free(struct
  	size = rx_ring->length * sizeof(struct bcm4908_enet_dma_ring_bd);
  	if (rx_ring->cpu_addr)
  		dma_free_coherent(dev, size, rx_ring->cpu_addr, rx_ring->dma_addr);
@@ -60,7 +60,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	tx_ring->is_tx = 1;
  	tx_ring->cfg_block = ENET_DMA_CH_TX_CFG;
  	tx_ring->st_ram_block = ENET_DMA_CH_TX_STATE_RAM;
-@@ -233,7 +239,7 @@ static int bcm4908_enet_dma_alloc(struct
+@@ -235,7 +241,7 @@ static int bcm4908_enet_dma_alloc(struct
  		return err;
  	}
  
@@ -69,7 +69,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	rx_ring->is_tx = 0;
  	rx_ring->cfg_block = ENET_DMA_CH_RX_CFG;
  	rx_ring->st_ram_block = ENET_DMA_CH_RX_STATE_RAM;
-@@ -846,6 +852,69 @@ static int bcm4908_enet_change_mtu(struc
+@@ -871,6 +877,69 @@ static int bcm4908_enet_change_mtu(struc
  	return 0;
  }
  
@@ -139,7 +139,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  static const struct net_device_ops bcm4908_enet_netdev_ops = {
  	.ndo_open = bcm4908_enet_open,
  	.ndo_stop = bcm4908_enet_stop,
-@@ -886,7 +955,7 @@ static int bcm4908_enet_probe(struct pla
+@@ -911,7 +980,7 @@ static int bcm4908_enet_probe(struct pla
  	if (err)
  		return err;
  
@@ -148,7 +148,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	if (err)
  		return err;
  
-@@ -897,6 +966,7 @@ static int bcm4908_enet_probe(struct pla
+@@ -922,6 +991,7 @@ static int bcm4908_enet_probe(struct pla
  	if (err)
  		eth_hw_addr_random(netdev);
  	netdev->netdev_ops = &bcm4908_enet_netdev_ops;

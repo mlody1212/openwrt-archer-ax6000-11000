@@ -11,17 +11,19 @@ station could join either radio until a reboot.
 With at least 16 frames out or queued on the host and no completion for
 txcpl_stall_ms (3 s; 0 is off, also in the middle of a stall) the stall is
 logged. If it lasts 2 s more, the read index of the completion ring is
-published to the dongle again, as if it had missed the last publications. If
-that does not end it within txcpl_stall_ms either, the firmware is restarted
-when txcpl_stall_reset is set and at least 64 frames are out (off by default).
-Otherwise the frames queued on the host are freed, all open flowrings are
-deleted so that the frames the dongle holds are released after tx_orphan_ms,
-and for a minute every new frame for the radio is dropped at once, so that
-none queues up behind a radio that completes nothing; hostapd sends the EAPOL
-frames of both radios from one thread. Then the radio is tried again. Fewer
-than 16 frames left at any step end the stall. A stall is counted as ended only
-by a completion, separately for one that came by itself and one that came after
-the publication; the counters are in msgbuf_stats.
+published to the dongle again, as if it had missed the last publications.
+If that does not end it within txcpl_stall_ms either, the firmware is
+restarted when txcpl_stall_reset is set and at least 64 frames are out (off
+by default). Otherwise the frames queued on the host are freed (taken off
+their rings under the table lock and given back after it, so that the lock
+is not held for each frame), all open flowrings are deleted so that the
+frames the dongle holds are released after tx_orphan_ms, and for a minute
+every new frame for the radio is dropped at once, so that none queues up
+behind a radio that completes nothing; hostapd sends the EAPOL frames of
+both radios from one thread. Then the radio is tried again. Fewer than 16
+frames left at any step end the stall. A stall is counted as ended only by
+a completion, separately for one that came by itself and one that came
+after the publication; the counters are in msgbuf_stats.
 
 The test knob that reproduces the stall, txcpl_hold_test, is not in the
 default series: it is ax6000/optional/807.
@@ -115,7 +117,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  
  	if (msgbuf->bca_ipc) {
  		/* CWI TxComplete (8B): pktid(word0), flow_ring_id|if_id(word1).
-@@ -2308,6 +2365,192 @@ again:
+@@ -2308,6 +2365,207 @@ again:
  }
  
  
@@ -267,30 +269,45 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
 +		WRITE_ONCE(msgbuf->txcpl_dead, true);
 +		n = 0;
 +		freed = 0;
-+		spin_lock_irqsave(&flow->table_lock, flags);
 +		for (i = 0; i < flow->nrofrings; i++) {
-+			struct brcmf_flowring_ring *ring = flow->rings[i];
++			struct brcmf_flowring_ring *ring;
++			struct sk_buff_head frames;
 +			struct brcmf_if *ifp;
 +			struct sk_buff *skb;
++			u8 ifidx;
 +
-+			if (!ring)
++			/* The frames queued on the host keep the memory of
++			 * their sockets, also on a ring the dongle has not
++			 * opened yet, which no deletion frees. Under the lock
++			 * they are only taken off the ring; they are given
++			 * back after it, with the interface looked up then,
++			 * as TX completions are.
++			 */
++			__skb_queue_head_init(&frames);
++			spin_lock_irqsave(&flow->table_lock, flags);
++			ring = flow->rings[i];
++			if (!ring) {
++				spin_unlock_irqrestore(&flow->table_lock, flags);
 +				continue;
++			}
 +			if (ring->status == RING_OPEN) {
 +				ring->restart = true;
 +				n++;
 +			}
-+			/* The frames queued on the host keep the memory of
-+			 * their sockets, also on a ring the dongle has not
-+			 * opened yet, which no deletion frees.
-+			 */
-+			ifp = brcmf_get_ifp(msgbuf->drvr,
-+					    brcmf_flowring_ifidx_get(flow, i));
-+			while ((skb = skb_dequeue(&ring->skblist))) {
++			ifidx = brcmf_flowring_ifidx_get(flow, i);
++			spin_lock(&ring->skblist.lock);
++			skb_queue_splice_tail_init(&ring->skblist, &frames);
++			spin_unlock(&ring->skblist.lock);
++			spin_unlock_irqrestore(&flow->table_lock, flags);
++
++			if (skb_queue_empty(&frames))
++				continue;
++			ifp = brcmf_get_ifp(msgbuf->drvr, ifidx);
++			while ((skb = __skb_dequeue(&frames))) {
 +				brcmf_txfinalize(ifp, skb, false);
 +				freed++;
 +			}
 +		}
-+		spin_unlock_irqrestore(&flow->table_lock, flags);
 +		msgbuf->txcpl_deletes += n;
 +		wiphy_err(wiphy, "TX completions still stopped %u ms after publishing the read index again, %u frames out (completion ring rp %u wp %u): %u queued frames freed, %u flowrings deleted and their frames released after %u ms, new frames for this radio dropped for %u s (txcpl_stall_reset %d)\n",
 +			  jiffies_to_msecs(jiffies - msgbuf->txcpl_since),
@@ -308,7 +325,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  int brcmf_proto_msgbuf_rx_trigger(struct device *dev)
  {
  	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
-@@ -2347,6 +2590,7 @@ int brcmf_proto_msgbuf_rx_trigger(struct
+@@ -2347,6 +2605,7 @@ int brcmf_proto_msgbuf_rx_trigger(struct
  		msgbuf->stall_check_next = jiffies + HZ / 4;
  		brcmf_flowring_unblock_stalled(msgbuf->flow);
  		brcmf_msgbuf_bcmc_stall_check(msgbuf);
@@ -316,7 +333,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	}
  
  	/* Soft-doorbell bring-up diagnostics (task #53) REMOVED 2026-08-09:
-@@ -2549,6 +2793,13 @@ static int brcmf_msgbuf_stats_read(struc
+@@ -2549,6 +2808,13 @@ static int brcmf_msgbuf_stats_read(struc
  		   msgbuf->tx_reclaimed, brcmf_tx_orphan_ms);
  	seq_printf(seq, "tx_after_reclaim: %llu (completions that came after that)\n",
  		   msgbuf->tx_after_reclaim);
@@ -330,7 +347,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  
  	seq_printf(seq, "\nh2d_flowrings: depth %u\n",
  		   BRCMF_H2D_TXFLOWRING_MAX_ITEM);
-@@ -2677,6 +2928,8 @@ int brcmf_proto_msgbuf_attach(struct brc
+@@ -2677,6 +2943,8 @@ int brcmf_proto_msgbuf_attach(struct brc
  				       GFP_KERNEL);
  	if (!msgbuf->flowring_gen)
  		goto fail;

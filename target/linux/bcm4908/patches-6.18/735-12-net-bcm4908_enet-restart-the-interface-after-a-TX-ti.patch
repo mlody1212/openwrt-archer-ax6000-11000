@@ -36,7 +36,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  };
  
  /***
-@@ -601,6 +604,32 @@ static int bcm4908_enet_stop(struct net_
+@@ -610,6 +613,32 @@ static int bcm4908_enet_stop(struct net_
  	return 0;
  }
  
@@ -69,7 +69,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  /* One descriptor always stays unused, so read_idx == write_idx can only
   * mean an empty ring
   */
-@@ -823,6 +852,7 @@ static const struct net_device_ops bcm49
+@@ -834,6 +863,7 @@ static const struct net_device_ops bcm49
  	.ndo_start_xmit = bcm4908_enet_start_xmit,
  	.ndo_set_mac_address = eth_mac_addr,
  	.ndo_change_mtu = bcm4908_enet_change_mtu,
@@ -77,7 +77,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  };
  
  static int bcm4908_enet_probe(struct platform_device *pdev)
-@@ -870,6 +900,8 @@ static int bcm4908_enet_probe(struct pla
+@@ -881,6 +911,8 @@ static int bcm4908_enet_probe(struct pla
  	netdev->min_mtu = ETH_ZLEN;
  	netdev->mtu = ETH_DATA_LEN;
  	netdev->max_mtu = ENET_MTU_MAX;
@@ -86,7 +86,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	netif_napi_add_tx(netdev, &enet->tx_ring.napi, bcm4908_enet_poll_tx);
  	netif_napi_add(netdev, &enet->rx_ring.napi, bcm4908_enet_poll_rx);
  
-@@ -892,6 +924,7 @@ static void bcm4908_enet_remove(struct p
+@@ -903,6 +935,7 @@ static void bcm4908_enet_remove(struct p
  	struct bcm4908_enet *enet = platform_get_drvdata(pdev);
  
  	unregister_netdev(enet->netdev);
