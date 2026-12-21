@@ -167,6 +167,27 @@ function config_add_mesh_params(config, data) {
 		config_add(config, param, data[param]);
 }
 
+// A phy whose address mask covers only low bits (brcmfmac on the BCM43684)
+// needs all of its BSSes in one block of addresses. With the address of one AP
+// set in the config, the others have to come from that one's block and not
+// from the address of the phy.
+function macaddr_base_from_ap(data) {
+	if (data.config.macaddr_base)
+		return;
+
+	let mask = trim(fs.readfile(`/sys/class/ieee80211/${data.phy}/address_mask`) ?? "");
+	if (!match(mask, /^00:00:00:00:00:/) || mask == "00:00:00:00:00:00")
+		return;
+
+	for (let k, v in data.interfaces) {
+		if (v.config.mode != 'ap' || !match(v.config.macaddr ?? "", /^[0-9a-fA-F:]{17}$/))
+			continue;
+
+		data.config.macaddr_base = lc(v.config.macaddr);
+		return;
+	}
+}
+
 function setup() {
 	let data = json(ARGV[3]);
 
@@ -208,6 +229,7 @@ function setup() {
 	delete config.hwmode;
 
 	validate('device', config);
+	macaddr_base_from_ap(data);
 	setup_phy(data.phy, data.config, data.data);
 
 	let supplicant_mesh;
