@@ -1,0 +1,40 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] net: dsa: bcm_sf2: tell the switch of the stations behind the CPU port
+
+The switch does not learn addresses from the frames the CPU sends: they carry
+a Broadcom tag with the port to send them out of (opcode 1), and such frames
+bypass the address table, also with learning enabled on the CPU port.
+
+So when a station moves from a LAN port to Wi-Fi, for the switch it stays
+behind that port. This is what happens to a client that roams from an access
+point behind a LAN port to the router itself: the bridge knows where it is now,
+but frames from the LAN do not reach it until the old entry ages out. And the
+frames for all other Wi-Fi clients have an address the switch does not know, so
+they go to all the LAN ports as well as to the CPU.
+
+Let DSA put the addresses the bridge has learned on foreign interfaces into the
+address table of the switch, towards the CPU port.
+
+Seen on an Archer AX6000 v1 with a station that moves from a LAN port to the
+2.4 GHz Wi-Fi with the same address. Before, none of 20 pings from the LAN was
+answered, and it took about five minutes until one was; the frames for a
+station new to the switch reached the CPU with reason code 0x20 (flooding).
+After, all 20 are answered and the reason code is 0x04 (switching).
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/dsa/bcm_sf2.c
++++ b/drivers/net/dsa/bcm_sf2.c
+@@ -1568,6 +1568,12 @@ static int bcm_sf2_sw_probe(struct platform_device *pdev)
+ 	ds->ops = &bcm_sf2_ops;
+ 	ds->phylink_mac_ops = &bcm_sf2_phylink_mac_ops;
+ 
++	/* The CPU port does not learn addresses. Without this the switch never
++	 * hears of the stations the bridge has on other interfaces, such as
++	 * Wi-Fi, and floods the frames for them to all of its bridged ports.
++	 */
++	ds->assisted_learning_on_cpu_port = true;
++
+ 	/* Advertise the 8 egress queues */
+ 	ds->num_tx_queues = SF2_NUM_EGRESS_QUEUES;
+ 
