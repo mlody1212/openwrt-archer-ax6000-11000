@@ -8,18 +8,18 @@ the vendors' own downloads (`ax6000/FIRMWARE.md`).
 This file says how to build and flash an image. The documentation will follow later; it will be based on the drivers
 as they are merged into mainline Linux.
 
-The driver for the Runner (the BCM4908's packet accelerator, RDP) will follow later too, so in this version routing,
-NAT and Wi-Fi traffic go through the CPU. The driver exists, but the logs of a router in daily use showed a serious
-problem: three times between 13 November and 5 December 2026, some of the 13 words in the Runner's own memory that
-hold the addresses of its tables and packet buffers changed, and the driver's watchdog had to restart the Runner each
-time. It is not known yet whether the driver or the Runner's own firmware changes them.
+The driver for the Runner (the BCM4908's packet accelerator, RDP) is not in this version, so routing, NAT and Wi-Fi
+traffic go through the CPU. It is on a branch of its own, `runner-experimental`: on a router in daily use the Runner
+still stops now and then and has to be restarted by the driver, and the cause is not known.
 
 The port was made for use in Denmark and tested there, so the Wi-Fi country is DK unless you change it ("Wi-Fi
 country" below).
 
-Tested on 15 December 2026, briefly, on one Archer AX6000 v1: LAN at 941 Mb/s, the WAN linked at 2.5 Gb/s, and a
-2.4 GHz access point stopped and started 18 times under broadcast load. Not tested on this version: 5 GHz, Wi-Fi
-clients, WAN throughput, and the Archer AX11000 v1 (its image builds, but has not been flashed on one).
+Tested on 22 December 2026 on one Archer AX6000 v1, with one Wi-Fi client (an Intel AX200) and a PC on LAN socket 1:
+WPA2 on 2.4 and 5 GHz, up to 1.28 Gb/s at 160 MHz; WPA3 and WPA2/WPA3 mixed on 2.4 GHz; two networks on one radio; a
+simulated radar; a client that moves from a LAN socket to Wi-Fi; LAN at 941 Mb/s. On 15 December the WAN linked at
+2.5 Gb/s. Not tested on this version: the throughput of the 2.5G WAN, many clients at once, and the Archer AX11000 v1
+(its image builds, but has not been flashed on one).
 
 Report problems with this port here, not to OpenWrt: OpenWrt does not support these routers.
 
@@ -109,8 +109,8 @@ The Archer AX11000 v1 has the same three (`...-tplink_archer-ax11000-v1...`). To
 keeping the settings (`sysupgrade -n`): each variant's network setup is made at the first boot with a fresh
 configuration.
 
-There is no switch between them in software, because with the Runner the 2.5G WAN and LAN 5-8 worked at the same
-time: its driver, which will follow later, makes the choice unnecessary.
+There is no switch between them in software: with the driver of the Runner (branch `runner-experimental`) the 2.5G WAN
+and LAN 5-8 work at the same time, so there is nothing to choose.
 
 ## Flashing
 
