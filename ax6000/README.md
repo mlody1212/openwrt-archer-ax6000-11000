@@ -122,6 +122,13 @@ the CFE fetches the file and writes it. Later images can go in with `sysupgrade`
 
 First boot: 192.168.1.1 (Archer AX11000 v1: 192.168.2.1), root without a password, Wi-Fi off. To turn it on, set a key first (Network > Wireless > Edit), then press Enable.
 
+## Bluetooth
+
+At boot `/etc/init.d/ax6000-bt` gives the controller the LAN MAC as its address. Until it has done that, the controller
+has the address from its firmware file, the same one on every unit. With `bluetoothd` there is nothing to do. A program
+that opens `hci0` itself, such as a Bluetooth proxy, has to start after `ax6000-bt addr` has finished: while the
+controller is in use, its address cannot be changed.
+
 ## Wi-Fi country
 
 A fresh configuration gets the country DK, because the port was made and tested in Denmark. Anywhere else set your
