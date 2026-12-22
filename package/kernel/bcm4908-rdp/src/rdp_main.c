@@ -154,6 +154,7 @@ struct rdp_priv {
 	bool rx_up;
 	unsigned int mhz;
 	struct delayed_work wd;
+	unsigned long wd_next;		/* the next full check */
 	u32 wd_tx_frames[2];
 	u64 wd_tx_sent[2];
 	unsigned int wd_tx_stuck[2];
@@ -693,6 +694,14 @@ static void rdp_fixed_read(u32 *v)
 		MREAD_32((u8 *)DEVICE_ADDRESS(rdp_fixed[i].runner) + rdp_fixed[i].sram, v[i]);
 }
 
+static bool rdp_fixed_changed(void)
+{
+	u32 v[ARRAY_SIZE(rdp_fixed)];
+
+	rdp_fixed_read(v);
+	return memcmp(v, rdp_fixed_value, sizeof(v)) != 0;
+}
+
 /* a core that is not idle a good half of the time */
 static bool rdp_wd_core_busy(void)
 {
@@ -725,12 +734,11 @@ static bool rdp_wd_core_busy(void)
  */
 static unsigned int rdp_wd_check(struct rdp_priv *p)
 {
-	u32 fixed[ARRAY_SIZE(rdp_fixed)], in, dropped, tx;
+	u32 in, dropped, tx;
 	unsigned int core, way, reason = 0;
 	u64 out, frames[2];
 
-	rdp_fixed_read(fixed);
-	if (memcmp(fixed, rdp_fixed_value, sizeof(fixed)))
+	if (rdp_fixed_changed())
 		reason |= RDP_WD_MEMORY;
 
 	/*
@@ -926,6 +934,24 @@ static void rdp_wd_fn(struct work_struct *w)
 	int period = READ_ONCE(watchdog);
 	unsigned int reason = 0;
 
+	/*
+	 * Until the next full check only the words that say where the tables are, ten times a second: with one of
+	 * them wrong the Runner may write anywhere, also into the memory of the kernel.
+	 */
+	if (period > 0 && !p->wd_gave_up && time_before(jiffies, p->wd_next)) {
+		bool changed = false;
+
+		if (!rdp_hw_lock()) {
+			changed = rdp_fixed_changed();
+			rdp_hw_unlock();
+		}
+		if (!changed) {
+			schedule_delayed_work(&p->wd, HZ / 10);
+			return;
+		}
+	}
+	p->wd_next = jiffies + max(period, 1) * HZ;
+
 	if (p->wd_gave_up && time_after(jiffies, p->wd_gave_up + READ_ONCE(wd_retry_s) * HZ))
 		rdp_wd_try_again(p);
 	if (!rdp_hw_lock()) {
@@ -959,7 +985,10 @@ static void rdp_wd_fn(struct work_struct *w)
 			rdp_restart();
 		}
 	}
-	schedule_delayed_work(&p->wd, (period > 0 ? period : 5) * HZ);
+	if (period > 0 && !p->wd_gave_up)
+		schedule_delayed_work(&p->wd, HZ / 10);
+	else
+		schedule_delayed_work(&p->wd, (period > 0 ? period : 5) * HZ);
 }
 
 #ifdef RDP_TEST
@@ -1002,6 +1031,7 @@ static int rdp_probe(struct platform_device *pdev)
 	p->dev = dev;
 	rdp_self = p;
 	INIT_DELAYED_WORK(&p->wd, rdp_wd_fn);
+	p->wd_next = jiffies;	/* they start below zero: 0 would be five minutes away */
 	platform_set_drvdata(pdev, p);
 
 	p->rdp = devm_platform_ioremap_resource_byname(pdev, "rdp");

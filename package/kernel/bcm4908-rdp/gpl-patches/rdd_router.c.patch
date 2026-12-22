@@ -11,3 +11,37 @@
      g_free_flow_entries_number = RDD_FLOW_ENTRIES_SIZE;
      g_free_flow_entries_head = 0;
      memset(g_free_flow_entries, 0, RDD_FLOW_ENTRIES_SIZE * sizeof(uint32_t));
+@@ -957,6 +959,13 @@
+         MWRITE_16 ( any_src_port_flow_counter_ptr, any_src_port_flow_counter );
+     }
+ 
++    context_cont_table_ptr = ( RDD_CONTEXT_CONTINUATION_TABLE_DTS * )ContextContTableBase;
++    context_cont_entry_ptr = &(context_cont_table_ptr->entry[ nat_cache_entry_index ] );
++    RDD_CONTEXT_CONTINUATION_ENTRY_FLOW_INDEX_WRITE ( flow_entry_index, context_cont_entry_ptr );
++
++    /* the Runner finds the entry by its key: the rest of it has to be in memory first */
++    wmb();
++
+     do
+     {
+         if ( add_connection->lookup_entry->dst_ip.family == bdmf_ip_family_ipv4 )
+@@ -973,6 +982,8 @@
+         RDD_NAT_CACHE_LKP_ENTRY_SRC_PORT_WRITE ( add_connection->lookup_entry->src_port, nat_cache_lkp_entry_ptr );
+         RDD_NAT_CACHE_LKP_ENTRY_PROTOCOL_WRITE ( nat_cache_lkp_entry_protocol, nat_cache_lkp_entry_ptr );
+         RDD_NAT_CACHE_LKP_ENTRY_KEY_EXTEND_WRITE ( add_connection->lookup_entry->dst_ip.family, nat_cache_lkp_entry_ptr );
++        /* and the key before the bit that makes it count */
++        wmb();
+         RDD_NAT_CACHE_LKP_ENTRY_VALID_WRITE ( 1/*On*/, nat_cache_lkp_entry_ptr );
+      
+         /* NAT cache workaround: the context table is wrap around at 64K while the key table is continuous */
+@@ -993,10 +1004,6 @@
+     /* return the index of the entry in the table */
+     add_connection->xo_entry_index = flow_entry_index;
+ 
+-    context_cont_table_ptr = ( RDD_CONTEXT_CONTINUATION_TABLE_DTS * )ContextContTableBase;
+-    context_cont_entry_ptr = &(context_cont_table_ptr->entry[ nat_cache_entry_index ] );
+-    RDD_CONTEXT_CONTINUATION_ENTRY_FLOW_INDEX_WRITE ( flow_entry_index, context_cont_entry_ptr );
+-
+ #if defined(CC_RDD_ROUTER_DEBUG)
+     {
+         __debug("%s, %u: connection_table_index %u\n", __FUNCTION__, __LINE__, context_cont_entry_ptr->connection_table_index);
