@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # 5 GHz channel analysis around radar detections: what the neighbouring networks
-# did 30 minutes before and an hour after our router left a DFS channel.
+# did in the 100 minutes before and the hour after our router left a DFS channel.
 
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=ax6000-dfs-skaner
-PKG_VERSION:=1.3.0
+PKG_VERSION:=1.3.1
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 PKG_MAINTAINER:=mlody1212 <kudzo51@gmail.com>
@@ -25,7 +25,7 @@ endef
 define Package/ax6000-dfs-skaner/description
   Scans the 5 GHz band every half hour with the router's own access point (each
   scan takes it off its channel for about 2 s) and keeps two hours of results in
-  RAM. When the router detects a radar it saves the half hour before, scans every
+  RAM. When the router detects a radar it saves the 100 minutes before, scans every
   five minutes for an hour and writes a report:
   which neighbouring networks shared the radar's channels, which of them left
   and when, which came back. `ax6000-dfs-skaner teraz` prints the channel

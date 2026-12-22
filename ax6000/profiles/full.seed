@@ -11,7 +11,7 @@
 #   QoS                  SQM with cake (QoS is ON in stock; costs CPU at ~1 Gb/s);
 #                        ax6000-lan-cake: optional cake on the LAN ports (off)
 #   Attack protection    ax6000-ochrona: the switch's DoS filter, WAN ping and flood limits (off)
-#   DFS scanner          ax6000-dfs-skaner: 5 GHz neighbours around radar detections (on, scans every 3 min)
+#   DFS scanner          ax6000-dfs-skaner: 5 GHz neighbours around radar detections (on, scans every half hour)
 #   Dynamic DNS          ddns-scripts + LuCI page
 #   VPN                  WireGuard and OpenVPN (LuCI proto pages); clients like
 #                        stock's VPN client: L2TP (xl2tpd), PPTP (ppp-mod-pptp) -
