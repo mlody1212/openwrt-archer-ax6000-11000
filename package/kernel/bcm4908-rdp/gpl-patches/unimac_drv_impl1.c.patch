@@ -1,0 +1,21 @@
+--- a/unimac_drv_impl1.c
++++ b/unimac_drv_impl1.c
+@@ -83,7 +83,7 @@
+ 
+ #if defined(CONFIG_BCM94908)
+ #include "bcm_map_part.h"
+-uint8_t *soc_base_address;      // used by DEVICE_ADDRESS()
++/* soc_base_address (DEVICE_ADDRESS()) is data_path_init()'s mapping of the RDP block */
+ #endif
+ 
+ /******************************************************************************/
+@@ -1306,9 +1306,6 @@
+     S_UNIMAC_CMD_REG	mCfgReg;
+     uint32_t max_frame_length = UNIMAC_MAX_FRAME_LENGHT;
+ 
+-#if defined(CONFIG_BCM94908)
+-    soc_base_address = RDP_BASE;
+-#endif
+ 
+     /*before calling this function make sure you pull out of reset the emac */
+ 

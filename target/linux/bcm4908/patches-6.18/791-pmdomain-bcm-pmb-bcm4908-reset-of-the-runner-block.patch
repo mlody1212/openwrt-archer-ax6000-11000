@@ -1,0 +1,64 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] pmdomain: bcm-pmb: a reset of the Runner block for its driver
+
+With no IOMMU between it and the RAM, a Runner gone wrong has to be stopped from
+the outside. Turning the block off stops all its bus masters and is the only
+reset known to work on a running block.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/pmdomain/bcm/bcm-pmb.c
++++ b/drivers/pmdomain/bcm/bcm-pmb.c
+@@ -405,6 +405,43 @@ static int bcm_pmb_power_off_fpm(struct
+ 	return bcm_pmb_power_off_device(pmb, bus, device);
+ }
+ 
++/**
++ * bcm_pmb_rdp_reset() - power the Runner block of the BCM4908 off and on again
++ *
++ * Every bus master of the block stops with it, whatever a stopped core of the
++ * Runner was about to do, and all its memories are gone. The PMC's PowerDevOnOff
++ * takes it off, but asked to turn it on again answers without doing so: zone by
++ * zone, then. SR_CONTROL reads 0 on the running block, and with all ones, which
++ * is what pmc_rdp_init() of the BCA SDK writes, its first access ends in an SError.
++ *
++ * Return: 0, or a negative error with the block possibly off: then nothing may
++ * touch it.
++ */
++int bcm_pmb_rdp_reset(void)
++{
++	struct bcm_pmb *pmb = READ_ONCE(bcm_pmb_pmc);
++	int bus = 0, err;
++	u8 device = 3;	/* PMB_ADDR_RDP of pmc_drv.h */
++
++	if (!pmb)
++		return -ENODEV;
++
++	err = bcm_pmb_bpcm_write(pmb, bus, device, BPCM_SR_CONTROL, 0);
++	if (!err)
++		err = bcm_pmb_dqm_cmd(pmb, PMC_CMD_POWER_DEV_ON_OFF,
++				      bcm_pmb_dqm_dev(bus, device), 0, 0, NULL, NULL);
++	if (err)
++		return err;
++	usleep_range(1000, 2000);
++
++	err = bcm_pmb_power_on_device(pmb, bus, device);
++	if (err)
++		return err;
++
++	return bcm_pmb_bpcm_write(pmb, bus, device, BPCM_SR_CONTROL, 0);
++}
++EXPORT_SYMBOL_GPL(bcm_pmb_rdp_reset);
++
+ static int bcm_pmb_power_on_sata(struct bcm_pmb *pmb, int bus, u8 device)
+ {
+ 	int err;
+--- a/include/linux/reset/bcm63xx_pmb.h
++++ b/include/linux/reset/bcm63xx_pmb.h
+@@ -79,5 +79,6 @@ static inline int bpcm_wr(void __iomem *
+ 
+ /* bcm-pmb: have the BCM4908 PMC take one PVT monitor reading (0 or -ENODEV) */
+ int bcm_pmb_get_pvt(unsigned int sel, u32 *raw);
++int bcm_pmb_rdp_reset(void);
+ 
+ #endif /* __BCM63XX_PMB_H */

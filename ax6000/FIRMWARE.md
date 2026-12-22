@@ -14,10 +14,31 @@ file has the hash listed below, so it serves only for a copy of the tested files
 | `package/firmware/bcm5499x-firmware/files/bcm5499x-b0.bin` | 294708 | `026408a3ba8c290a` | BCM54991E ("Blackfin") B0 PHY firmware 2.3.3 from the Broadcom SDK 5.04L04 in the TP-Link Archer BE900 v2 GPL release (`blackfin_b0_firmware.bin`), converted to big-endian 32-bit words (the order the driver streams). |
 | `package/firmware/bcm5499x-firmware/files/bcm5499x-a0.bin` | 294504 | `c2d79d350d417f9f` | Blackfin A0 firmware 0.2.4: array `bcm5499x_a0_firmware` of the AX6000 v1 GPL code (the same in its releases of 2019 and 2026-11). |
 | `package/firmware/bcm20704-firmware/files/BCM.tplink,archer-ax6000-v1.hcd` | 15507 | `9445a56f64114dd3` | BCM20704 Bluetooth patch RAM: `/etc/bluetooth/firmware.hcd` of the TP-Link stock root filesystem. |
-| `package/firmware/bcm4908-runner-firmware/files/wl4908_runner_fw_{a,b,c,d}.bin` | 4 x 32768 | see `firmware-runner.sha256` | not used by this version; extracted from the AX6000 GPL with `extract-firmware.py --ax6000-gpl`. Runner (RDP WL4908) microcode 2.5.0.225304, the stock firmware's, for the two main and two pico cores, converted from the `firmware_bin/*.c` arrays of the AX6000 v1 GPL code of 2026-11. Only for the Runner driver, which is not in this version. |
+| `package/firmware/bcm4908-runner-firmware/files/wl4908_runner_fw_{a,b,c,d}.bin` | 4 x 32768 | see `firmware-runner.sha256` | not in this repository and never in an image: Runner (RDP WL4908) microcode 2.5.0.225304, the stock firmware's, for the two main and two pico cores, converted from the `firmware_bin/*.c` arrays of the AX6000 v1 GPL code of 2026-11. On a router: `runner-microcode.py` (below); into a tree: `extract-firmware.py --ax6000-gpl`. |
 | `package/firmware/bcm4908-runner-firmware/files/wl4908_runner_pred_{a,b,c,d}.bin` | 4 x 1024 | see `firmware-runner.sha256` | Runner prediction tables, same source and same way. |
 | `package/kernel/bcm63xx-cfe/files/tplink,archer-ax6000-v1/cferam.000` | 457124 | `944b7112c25b9cd4` | CFE RAM stage from the test unit's bootfs (`cferam.008`, CFE built 2025-04-24); the same as in the OEM firmware 1.4.3-P1 except the 13-byte build-date banner. |
 | `package/kernel/bcm63xx-cfe/files/tplink,archer-ax11000-v1/cferam.000` | 458596 | `df14f03cebff130d` | CFE RAM stage from the bootfs of the AX11000 v1 OEM firmware 2.2.1 (2025-07-25). |
+
+## The Runner's microcode on a running router
+
+An image built with `ax6000/profiles/runner.seed` carries the driver of the Runner (`kmod-bcm4908-rdp`) but not its
+microcode. Without it the router works
+as one without the Runner: the WAN socket on the switch, everything forwarded by the CPU, sockets 5-8 off. To turn
+the Runner on, make the microcode from TP-Link's own GPL code and put it on the router:
+
+```sh
+# TP-Link's GPL code of the Archer AX6000 v1 of 2026-11 (GPL_AX6000v1.tar.gz), from the GPL Code tab of
+# https://www.tp-link.com/us/support/download/archer-ax6000/v1/ (not on the European pages), unpacked
+ax6000/scripts/runner-microcode.py --gpl <unpacked GPL code> --router 192.168.1.1
+# then restart the router
+```
+
+Only the GPL code of 2026-11 fits this driver: the one of 2019 (`Archer_AX6000v1_GPL_code.tar.gz`) has other
+microcode (2.5.0.199368), and the script refuses it. The script needs only Python 3 and `ssh`. It converts the eight arrays, checks each file against the hashes the
+port was tested with, copies them to `/lib/firmware/rdp/` and adds that directory to `/etc/sysupgrade.conf`, so the
+files stay through upgrades that keep the settings. `--out <dir>` instead of `--router` writes the files for
+copying by hand; `--remove` takes them off the router again. At the next start the driver loads them, the Runner
+takes the WAN socket over and LuCI shows it under Network -> Runner.
 
 ## Licensing, in short
 
@@ -35,8 +56,8 @@ file has the hash listed below, so it serves only for a copy of the tested files
   of the two cferam files only its own board's. The cferam goes into the boot file system, the rest into
   `/lib/firmware`, the AX11000 NVRAM only when it is in the tree (the BCM20704 file with the `bt` or `full` profile). No
   licence from Broadcom is known for them.
-- Runner microcode: not used by this version (the Runner comes later); `extract-firmware.py --ax6000-gpl` makes it
-  from TP-Link's GPL code.
+- Runner microcode: the port's build never puts it into an image; `runner-microcode.py` makes it from TP-Link's GPL
+  code on the user's PC.
 
 ## Rebuilding the files from the vendors' downloads
 

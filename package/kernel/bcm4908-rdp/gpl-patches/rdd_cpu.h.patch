@@ -1,0 +1,17 @@
+--- a/rdd_cpu.h
++++ b/rdd_cpu.h
+@@ -881,6 +881,14 @@
+ 
+             free_index = (uint16_t)swap2bytes(free_indexes_array[release_ptr_index]) & ~LILAC_RDD_CPU_TX_SKB_INDEX_OWNERSHIP_BIT_MASK;
+ 
++            /* it comes from the Runner: past the end of the array is a pointer to anything */
++            if (unlikely(free_index >= g_cpu_tx_abs_packet_limit))
++            {
++                printk_ratelimited("ERR !! RDD FREE: f_rdd_release_free_skb() : free_index %u out of range\n", free_index);
++                g_cpu_tx_skb_free_indexes_release_ptr = ( g_cpu_tx_skb_free_indexes_release_ptr + 1 ) % g_cpu_tx_abs_packet_limit;
++                continue;
++            }
++
+ #if defined(CC_RDD_CPU_SPDSVC_DEBUG)
+             if( ( bdmf_sysb )g_cpu_tx_skb_pointers_reference_array[ free_index ] == g_spdsvc_setup_sysb_ptr )
+             {

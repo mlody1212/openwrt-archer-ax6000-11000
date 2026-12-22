@@ -25,7 +25,7 @@ between counting its frames and taking one and log "No SKB, but qlen 0"
 (found in review; not seen in 6 stops). The same change for mainline,
 which has no 797, is patch 1/2 of v3 of 784.
 
-Tested on #1 on 11 Dec 2026: a hidden 2.4 GHz AP stopped and started with
+Tested on an Archer AX6000 v1 on 11 Dec 2026: a hidden 2.4 GHz AP stopped and started with
 hostapd_cli while the router sent 2000 broadcasts a second, with a test
 patch that can put the check and the claim apart again and sleep 200 ms
 between finding a ring and deleting it. Apart, the link-down event and the
@@ -36,9 +36,9 @@ the event went on, and found nothing to delete (without the sleep the
 ring was RING_CLOSING by then, which the old check also skips). No
 "No SKB" in the log. After every stop no ring of the AP was left, and the
 new broadcast ring was read after every start.
-The port-618 image (without Runner, no test patch): 3 stops; after each
-no ring of the AP was left, the new broadcast ring was read after each
-start, and no "No SKB" in the log.
+The images without the test patch, runner-618 and port-618: 3 stops
+each; after each no ring of the AP was left, the new broadcast ring was
+read after each start, and no "No SKB" in the log.
 
 Signed-off-by: mlody1212 <kudzo51@gmail.com>
 ---
@@ -112,7 +112,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
-@@ -1698,9 +1698,15 @@ static void brcmf_msgbuf_bcmc_restart_wo
+@@ -1791,9 +1791,15 @@ static void brcmf_msgbuf_bcmc_restart_wo
  	u16 i;
  
  	for (i = 0; i < flow->nrofrings; i++) {

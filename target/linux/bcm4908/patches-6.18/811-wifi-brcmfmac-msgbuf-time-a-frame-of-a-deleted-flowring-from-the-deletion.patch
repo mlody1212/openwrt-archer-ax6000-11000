@@ -14,7 +14,7 @@ Such a frame is now released tx_orphan_ms after the deletion of its ring:
 the deletion stamps the frames it leaves out, and brcmf_msgbuf_tx_reclaim()
 stamps any it finds without a stamp. The answer of the firmware to the
 deletion does not shorten that. In a test on 17 Dec 2026 that held back the
-TX completion ring (optional 807), the firmware answered the deletion of
+TX completion ring (the knob of 806), the firmware answered the deletion of
 the broadcast ring while the completions of its 512 frames were still to
 come; they came minutes later. msgbuf_stats counts such frames, still out
 at the answer (tx_answered_out).
@@ -27,7 +27,7 @@ buffer. 0 turns the release off as before. The comments and messages that
 named the old limit say the new one.
 
 Tested on an Archer AX6000 v1 on 17 Dec 2026 with the TX completion ring
-held back (optional 807) under 100 broadcasts a second: two deletions
+held back (the knob of 806) under 100 broadcasts a second: two deletions
 left 480 and 864 frames out, which were released 60.99 s and 60.24 s
 after their deletions (480 of them were still out when the firmware
 answered the first one), and the quarantine dropped all 1344 completions
@@ -39,7 +39,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
 ---
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
-@@ -115,14 +115,14 @@ MODULE_PARM_DESC(bcmc_stall_ms,
+@@ -124,14 +124,14 @@ MODULE_PARM_DESC(bcmc_test_freeze, "Test
   * such frame keeps its pktid for good, and the 2048 of a radio run out:
   * "No PKTID available", and the radio sends nothing more, not even EAPOL,
   * until the module is reloaded (seen with a 6.18 image on 2026-10-24, 20-40
@@ -58,7 +58,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  
  /* An access point drops unicast to an address that is not one of its stations
   * instead of asking the firmware for a ring for it (brcmf_flowring_peer_known()).
-@@ -137,8 +137,8 @@ MODULE_PARM_DESC(tx_orphan_ms,
+@@ -146,8 +146,8 @@ MODULE_PARM_DESC(tx_orphan_ms,
   * published to the dongle again, as if it had missed the last publications;
   * if that does not help within txcpl_stall_ms either, the firmware is
   * restarted when txcpl_stall_reset is set, and otherwise the flowrings are
@@ -69,7 +69,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
   */
  static uint brcmf_txcpl_stall_ms = 3000;
  module_param_named(txcpl_stall_ms, brcmf_txcpl_stall_ms, uint, 0644);
-@@ -407,6 +407,7 @@ struct brcmf_msgbuf {
+@@ -438,6 +438,7 @@ struct brcmf_msgbuf {
  	u64 tx_orphaned;	/* still out when brcmf_msgbuf_delete_flowring() gave up */
  	u64 tx_late;		/* completed after their flowring was deleted */
  	u32 tx_late_max_ms;	/* the latest of those, after posting */
@@ -77,7 +77,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	u64 tx_reclaimed;	/* given up and released by the host */
  	u64 tx_after_reclaim;	/* completions that came for a released frame */
  	unsigned long tx_reclaim_next;
-@@ -443,6 +444,8 @@ struct brcmf_msgbuf_pktid {
+@@ -474,6 +475,8 @@ struct brcmf_msgbuf_pktid {
  	u16 gen;		/* TX: the flowring's generation then */
  	u16 reclaimed_from;	/* TX: flowid + 1 of a frame released here */
  	u8 ifidx;		/* TX */
@@ -86,7 +86,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  };
  
  struct brcmf_msgbuf_pktids {
-@@ -536,6 +539,7 @@ brcmf_msgbuf_alloc_tx_pktid(struct devic
+@@ -567,6 +570,7 @@ brcmf_msgbuf_alloc_tx_pktid(struct devic
  	array[*idx].gen = gen;
  	array[*idx].ifidx = ifidx;
  	array[*idx].posted = now;
@@ -94,7 +94,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	atomic_set_release(&array[*idx].allocated, 1);
  
  	pktids->last_allocated_idx = *idx;
-@@ -1636,11 +1640,6 @@ static bool brcmf_msgbuf_in_cac(struct b
+@@ -1729,11 +1733,6 @@ static bool brcmf_msgbuf_in_cac(struct b
  	return cfg && READ_ONCE(cfg->dfs_cac);
  }
  
@@ -106,7 +106,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  static void brcmf_msgbuf_bcmc_stall_check(struct brcmf_msgbuf *msgbuf)
  {
  	struct brcmf_flowring *flow = msgbuf->flow;
-@@ -1714,6 +1713,44 @@ static void brcmf_msgbuf_bcmc_restart_wo
+@@ -1807,6 +1806,44 @@ static void brcmf_msgbuf_bcmc_restart_wo
  }
  
  
@@ -151,7 +151,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  static void brcmf_msgbuf_tx_reclaim(struct brcmf_msgbuf *msgbuf)
  {
  	struct brcmf_msgbuf_pktids *pktids = msgbuf->tx_pktids;
-@@ -1733,8 +1770,17 @@ static void brcmf_msgbuf_tx_reclaim(stru
+@@ -1826,8 +1863,17 @@ static void brcmf_msgbuf_tx_reclaim(stru
  
  		if (atomic_read_acquire(&p->allocated) != 1 ||
  		    p->flowid >= msgbuf->max_flowrings ||
@@ -171,7 +171,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  			continue;
  
  		skb = p->skb;
-@@ -1755,8 +1801,8 @@ static void brcmf_msgbuf_tx_reclaim(stru
+@@ -1848,8 +1894,8 @@ static void brcmf_msgbuf_tx_reclaim(stru
  		return;
  	msgbuf->tx_reclaimed += n;
  	wiphy_info(msgbuf->drvr->wiphy,
@@ -182,7 +182,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  }
  
  
-@@ -2262,6 +2308,7 @@ brcmf_msgbuf_process_flow_ring_delete_re
+@@ -2362,6 +2408,7 @@ brcmf_msgbuf_process_flow_ring_delete_re
  	brcmf_dbg(MSGBUF, "Flowring %d Delete response status %d\n", flowid,
  		  status);
  
@@ -190,7 +190,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	brcmf_msgbuf_remove_flowring(msgbuf, flowid);
  }
  
-@@ -2398,7 +2445,7 @@ again:
+@@ -2498,7 +2545,7 @@ again:
  
  
  /* TX frames handed to the dongle and not completed, not counting those of
@@ -199,7 +199,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
   * frames still queued on the host for a flowring: a dongle that has stopped
   * also stops taking them, for want of pktids or of an open ring, and unlike
   * the frames handed over (orphaned in brcmf_msgbuf_txflow()) they keep the
-@@ -2588,7 +2635,7 @@ static void brcmf_msgbuf_txcpl_stall_che
+@@ -2701,7 +2748,7 @@ static void brcmf_msgbuf_txcpl_stall_che
  			}
  		}
  		msgbuf->txcpl_deletes += n;
@@ -208,7 +208,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  			  jiffies_to_msecs(jiffies - msgbuf->txcpl_since),
  			  out, cr->r_ptr, cr->w_ptr, freed, n,
  			  brcmf_tx_orphan_ms, BRCMF_TXCPL_QUIET / HZ,
-@@ -2716,6 +2763,11 @@ void brcmf_msgbuf_delete_flowring(struct
+@@ -2889,6 +2936,11 @@ void brcmf_msgbuf_delete_flowring(struct
  			if (atomic_read(&array[i].allocated) != 1 ||
  			    array[i].flowid != flowid || array[i].gen != gen)
  				continue;
@@ -220,7 +220,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  			left++;
  			if (now - array[i].posted > oldest)
  				oldest = now - array[i].posted;
-@@ -2839,7 +2891,9 @@ static int brcmf_msgbuf_stats_read(struc
+@@ -3012,7 +3064,9 @@ static int brcmf_msgbuf_stats_read(struc
  		   msgbuf->tx_orphaned);
  	seq_printf(seq, "tx_late:       %llu   (completed later anyway, at most %u ms after posting)\n",
  		   msgbuf->tx_late, msgbuf->tx_late_max_ms);

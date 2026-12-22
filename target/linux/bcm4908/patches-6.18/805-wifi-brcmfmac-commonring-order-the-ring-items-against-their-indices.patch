@@ -16,7 +16,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
 ---
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/commonring.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/commonring.c
-@@ -185,6 +185,12 @@ int brcmf_commonring_write_complete(stru
+@@ -185,6 +185,12 @@
  
  	commonring->f_ptr = commonring->w_ptr;
  
@@ -29,7 +29,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	if (commonring->cr_write_wptr)
  		commonring->cr_write_wptr(commonring->cr_ctx);
  	if (commonring->cr_ring_bell)
-@@ -217,6 +223,11 @@ void *brcmf_commonring_get_read_ptr(stru
+@@ -217,6 +223,11 @@
  	if (*n_items == 0)
  		return NULL;
  
@@ -41,7 +41,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	return commonring->buf_addr +
  	       (commonring->r_ptr * commonring->item_len);
  }
-@@ -229,6 +240,10 @@ int brcmf_commonring_read_complete(struc
+@@ -229,6 +240,10 @@
  	if (commonring->r_ptr == commonring->depth)
  		commonring->r_ptr = 0;
  
@@ -54,7 +54,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
-@@ -755,7 +755,8 @@ brcmf_pcie_read_idx(struct brcmf_pciedev
+@@ -756,7 +756,8 @@
  {
  	u16 *address = devinfo->idxbuf + mem_offset;
  
@@ -64,7 +64,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  }
  
  
-@@ -765,7 +766,7 @@ brcmf_pcie_write_idx(struct brcmf_pciede
+@@ -766,7 +767,7 @@
  {
  	u16 *address = devinfo->idxbuf + mem_offset;
  

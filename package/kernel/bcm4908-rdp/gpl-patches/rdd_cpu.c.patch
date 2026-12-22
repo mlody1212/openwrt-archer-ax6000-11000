@@ -1,0 +1,217 @@
+--- a/rdd_cpu.c
++++ b/rdd_cpu.c
+@@ -21,6 +21,7 @@
+ :>
+ */
+ 
++#include <linux/delay.h>
+ #include "rdd.h"
+ #include "dhd_defs.h"
+ 
+@@ -198,6 +199,8 @@
+     g_cpu_tx_skb_free_indexes_cache.write = 0;
+     g_cpu_tx_skb_free_indexes_cache.read = 0;
+     g_cpu_tx_skb_free_indexes_cache.count = 0;
++    /* the Runner can be restarted: the cache stays */
++    if (g_cpu_tx_skb_free_indexes_cache.data == NULL)
+     g_cpu_tx_skb_free_indexes_cache.data = (uint16_t *)CACHED_MALLOC_ATOMIC(sizeof(RDD_FREE_SKB_INDEXES_FIFO_ENTRY_DTS) * g_cpu_tx_abs_packet_limit);
+ 
+     if (g_cpu_tx_skb_free_indexes_cache.data == NULL)
+@@ -273,6 +276,51 @@
+ }
+ 
+ 
++/* 10 us each: 100 ms for a message that normally takes microseconds */
++#define RDD_CPU_TX_WAIT_TRIES 10000
++
++static RDD_CPU_TX_DESCRIPTOR_DTS *rdd_cpu_tx_stuck_descriptor[ 4 ];
++
++static uint32_t rdd_first_call_meter[ 2 ] = { LILAC_RDD_TRUE, LILAC_RDD_TRUE };
++static uint32_t rdd_first_call_a = LILAC_RDD_TRUE;
++static uint32_t rdd_first_call_b = LILAC_RDD_TRUE;
++static uint32_t rdd_first_call_c = LILAC_RDD_TRUE;
++
++/* the Runner can be restarted: what only a first start finds at zero */
++void rdd_restart_clear ( void )
++{
++    extern uint32_t g_ih_lookup_mode_occupied[ 2 ];
++    extern uint32_t g_rate_controllers_pool_idx;
++    extern uint32_t g_cpu_tx_skb_free_indexes_release_ptr;
++    extern uint32_t g_cpu_tx_released_skb_counter;
++    extern uint32_t g_cpu_tx_no_free_skb_counter;
++    extern uint32_t g_cpu_tx_queue_full_counter;
++    extern uint32_t g_cpu_tx_sent_abs_packets_counter;
++    extern uint32_t g_cpu_tx_pending_free_indexes_counter;
++
++    rdd_first_call_meter[ 0 ] = LILAC_RDD_TRUE;
++    rdd_first_call_meter[ 1 ] = LILAC_RDD_TRUE;
++    rdd_first_call_a = LILAC_RDD_TRUE;
++    rdd_first_call_b = LILAC_RDD_TRUE;
++    rdd_first_call_c = LILAC_RDD_TRUE;
++    memset ( g_cpu_tx_queue_free_counter, 0, sizeof ( g_cpu_tx_queue_free_counter ) );
++    memset ( g_ih_lookup_mode_occupied, 0, sizeof ( g_ih_lookup_mode_occupied ) );
++    g_rate_controllers_pool_idx = 0;
++    g_cpu_tx_skb_free_indexes_release_ptr = 0;
++    g_cpu_tx_released_skb_counter = 0;
++    g_cpu_tx_no_free_skb_counter = 0;
++    g_cpu_tx_queue_full_counter = 0;
++    g_cpu_tx_sent_abs_packets_counter = 0;
++    g_cpu_tx_pending_free_indexes_counter = 0;
++    g_ingress_packet_descriptors_counter = 0;
++}
++
++/* after a reset of the Runner */
++void rdd_cpu_tx_stuck_clear ( void )
++{
++    memset ( rdd_cpu_tx_stuck_descriptor, 0, sizeof ( rdd_cpu_tx_stuck_descriptor ) );
++}
++
+ BL_LILAC_RDD_ERROR_DTE f_rdd_cpu_tx_send_message ( LILAC_RDD_CPU_TX_MESSAGE_TYPE  xi_msg_type,
+                                                    LILAC_RDD_RUNNER_INDEX_DTS     xi_runner_index,
+                                                    uint32_t                       xi_sram_base,
+@@ -285,6 +333,18 @@
+     RDD_CPU_TX_DESCRIPTOR_DTS   *cpu_tx_descriptor_ptr;
+ #if !defined(BDMF_SYSTEM_SIM)
+     uint32_t                    cpu_tx_descriptor_valid;
++    uint32_t                    wait_tries;
++
++    /* a core that left the last message unanswered will not take this one either */
++    if ( rdd_cpu_tx_stuck_descriptor[ xi_runner_index ] )
++    {
++        RDD_CPU_TX_MESSAGE_DESCRIPTOR_VALID_READ ( cpu_tx_descriptor_valid, rdd_cpu_tx_stuck_descriptor[ xi_runner_index ] );
++
++        if ( cpu_tx_descriptor_valid == LILAC_RDD_TRUE )
++            return ( BL_LILAC_RDD_ERROR_CPU_TX_QUEUE_FULL );
++
++        rdd_cpu_tx_stuck_descriptor[ xi_runner_index ] = NULL;
++    }
+ #endif
+ 
+     cpu_tx_descriptor_ptr = ( RDD_CPU_TX_DESCRIPTOR_DTS * )(DEVICE_ADDRESS( xi_sram_base ) + g_cpu_tx_queue_write_ptr[ xi_runner_index ] );
+@@ -312,7 +372,7 @@
+     }
+ 
+ #ifdef CONFIG_DHD_RUNNER
+-    if ( is_dhd_enabled[xi_parameter_2 >> 14] && xi_runner_index == PICO_RUNNER_A && xi_msg_type == LILAC_RDD_CPU_TX_MESSAGE_DHD_MESSAGE )
++    if ( is_dhd_enabled[(xi_parameter_2 >> 14) & 0x3] && xi_runner_index == PICO_RUNNER_A && xi_msg_type == LILAC_RDD_CPU_TX_MESSAGE_DHD_MESSAGE )
+     {
+         RDD_CPU_TX_DHD_MESSAGE_DESCRIPTOR_DHD_MSG_TYPE_WRITE( xi_parameter_1, cpu_tx_descriptor_ptr );
+         RDD_CPU_TX_DHD_MESSAGE_DESCRIPTOR_FLOW_RING_ID_WRITE( (xi_parameter_2 & ~0xc000), cpu_tx_descriptor_ptr );
+@@ -409,12 +469,28 @@
+ #if !defined(BDMF_SYSTEM_SIM)
+     if ( xi_wait == BL_LILAC_RDD_WAIT )
+     {
+-        /* wait for the cpu tx thread to finish the current message */
++        /*
++         * wait for the cpu tx thread to finish the current message, within limits: the wait runs with
++         * interrupts off, and a stopped core would otherwise take the kernel down with it
++         */
++        wait_tries = RDD_CPU_TX_WAIT_TRIES;
++
+         do
+         {
+             RDD_CPU_TX_MESSAGE_DESCRIPTOR_VALID_READ ( cpu_tx_descriptor_valid, ( ( volatile RDD_CPU_TX_DESCRIPTOR_DTS * )cpu_tx_descriptor_ptr ) );
++
++            if ( cpu_tx_descriptor_valid != LILAC_RDD_TRUE )
++                break;
++
++            udelay ( 10 );
++        }
++        while ( --wait_tries );
++
++        if ( !wait_tries )
++        {
++            rdd_cpu_tx_stuck_descriptor[ xi_runner_index ] = cpu_tx_descriptor_ptr;
++            return ( BL_LILAC_RDD_ERROR_CPU_TX_QUEUE_FULL );
+         }
+-        while ( cpu_tx_descriptor_valid == LILAC_RDD_TRUE );
+     }
+ #endif
+ 
+@@ -656,7 +732,6 @@
+ {
+     RDD_CPU_RX_METER_TABLE_DTS  *cpu_meter_table_ptr;
+     RDD_CPU_RX_METER_ENTRY_DTS  *cpu_meter_entry_ptr;
+-    static uint32_t             api_first_time_call[ 2 ] = { LILAC_RDD_TRUE, LILAC_RDD_TRUE };
+ 
+     if ( xi_direction == rdpa_dir_ds )
+     {
+@@ -677,10 +752,10 @@
+ 
+     RDD_CPU_RX_METER_ENTRY_ALLOCATED_BUDGET_WRITE ( xi_average_rate, cpu_meter_entry_ptr );
+ 
+-    if ( api_first_time_call[ xi_direction ] )
++    if ( rdd_first_call_meter[ xi_direction ] )
+     {
+         rdd_timer_task_config ( xi_direction, LILAC_RDD_CPU_RX_METER_TIMER_PERIOD, CPU_RX_METER_BUDGET_ALLOCATE_CODE_ID );
+-        api_first_time_call[ xi_direction ] = LILAC_RDD_FALSE;
++        rdd_first_call_meter[ xi_direction ] = LILAC_RDD_FALSE;
+     }
+ 
+     return ( BL_LILAC_RDD_OK );
+@@ -1311,7 +1386,6 @@
+     RDD_INTERRUPT_COALESCING_CONFIG_TABLE_DTS *ic_table_ptr;
+     RDD_INTERRUPT_COALESCING_CONFIG_DTS       *ic_entry_ptr;
+     uint16_t                                  *ic_timer_period;
+-    static uint32_t                           api_first_time_call = LILAC_RDD_TRUE;
+ 
+     if( xi_ring_id > RDD_INTERRUPT_COALESCING_CONFIG_TABLE_SIZE )
+     {
+@@ -1324,7 +1398,7 @@
+     RDD_INTERRUPT_COALESCING_CONFIG_CONFIGURED_TIMEOUT_WRITE( xi_timeout_us, ic_entry_ptr );
+     RDD_INTERRUPT_COALESCING_CONFIG_CONFIGURED_MAX_PACKET_COUNT_WRITE( xi_max_packet_count, ic_entry_ptr );
+ 
+-    if ( api_first_time_call )
++    if ( rdd_first_call_a )
+     {
+         ic_timer_period = ( uint16_t * )(DEVICE_ADDRESS( RUNNER_COMMON_0_OFFSET ) + INTERRUPT_COALESCING_TIMER_PERIOD_ADDRESS );
+ #if defined(FIRMWARE_INIT)
+@@ -1344,7 +1418,7 @@
+         runner_cpu_wakeup_register.thread_num = CPU_RX_INTERRUPT_COALESCING_THREAD_NUMBER % 32;
+         RUNNER_REGS_0_CFG_CPU_WAKEUP_WRITE ( runner_cpu_wakeup_register );
+ #endif
+-        api_first_time_call = LILAC_RDD_FALSE;
++        rdd_first_call_a = LILAC_RDD_FALSE;
+     }
+ 
+     return ( BL_LILAC_RDD_OK );
+@@ -1582,9 +1656,8 @@
+     RUNNER_REGS_CFG_TIMER_TARGET           runner_timer_target_register;
+     RUNNER_REGS_CFG_CPU_WAKEUP             runner_cpu_wakeup_register;
+ #endif
+-    static uint32_t                        api_first_time_call = LILAC_RDD_TRUE;
+ 
+-    if ( api_first_time_call )
++    if ( rdd_first_call_b )
+     {
+         f_rdd_spdsvc_initialize_structs( rdpa_dir_us );
+         f_rdd_spdsvc_initialize_structs( rdpa_dir_ds );
+@@ -1607,7 +1680,7 @@
+         runner_cpu_wakeup_register.thread_num = DS_SPDSVC_THREAD_NUMBER % 32;
+         RUNNER_REGS_0_CFG_CPU_WAKEUP_WRITE ( runner_cpu_wakeup_register );
+ #endif
+-        api_first_time_call = LILAC_RDD_FALSE;
++        rdd_first_call_b = LILAC_RDD_FALSE;
+     }
+ 
+     return ( BL_LILAC_RDD_OK );
+@@ -1616,9 +1689,8 @@
+ 
+ BL_LILAC_RDD_ERROR_DTE rdd_cpu_tx_free_skb_timer_config ( void )
+ {
+-    static uint32_t               api_first_time_call = LILAC_RDD_TRUE;
+ 
+-    if ( api_first_time_call )
++    if ( rdd_first_call_c )
+     {
+ #if !defined(FIRMWARE_INIT)
+ 
+@@ -1629,7 +1701,7 @@
+         rdd_timer_task_config ( rdpa_dir_ds, 100, FREE_SKB_INDEX_ALLOCATE_CODE_ID );
+ #endif
+ 
+-        api_first_time_call = LILAC_RDD_FALSE;
++        rdd_first_call_c = LILAC_RDD_FALSE;
+     }
+ 
+     return ( BL_LILAC_RDD_OK );

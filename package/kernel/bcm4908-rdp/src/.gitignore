@@ -1,0 +1,13 @@
+# output of a build outside OpenWrt
+*.o
+*.ko
+*.mod
+*.mod.c
+.*.cmd
+Module.symvers
+modules.order
+build.log
+
+# Broadcom's header with a "proprietary" notice: never committed, and it would shadow our
+# ../data_path_init.h for gpl/data_path_init.c
+gpl/data_path_init.h

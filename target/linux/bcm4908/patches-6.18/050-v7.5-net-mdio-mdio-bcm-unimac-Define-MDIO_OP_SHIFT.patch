@@ -1,0 +1,62 @@
+From b2543f9172f760d85dbf3fbc6ff04eefd29172f0 Mon Sep 17 00:00:00 2001
+From: Florian Fainelli <florian.fainelli@broadcom.com>
+Date: Tue, 24 Nov 2026 10:58:18 -0800
+Subject: [PATCH] net: mdio: mdio-bcm-unimac: Define MDIO_OP_SHIFT
+
+The MDIO_CMD operation code field starts at bit 26. Define
+MDIO_OP_SHIFT for it and use it to build the opcodes instead of open
+coding the shift.
+
+While at it, rename MDIO_RD and MDIO_WR to MDIO_RD_C22 and MDIO_WR_C22 to
+make it clear that these are the Clause 22 opcodes, in preparation for
+adding the Clause 45 ones.
+
+No functional change.
+
+Reviewed-by: Andrew Lunn <andrew@lunn.ch>
+Reviewed-by: Nicolai Buchwitz <nb@tipi-net.de>
+Signed-off-by: Florian Fainelli <florian.fainelli@broadcom.com>
+Link: https://patch.msgid.link/20261124185820.3954716-3-florian.fainelli@broadcom.com
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+---
+ drivers/net/mdio/mdio-bcm-unimac.c | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/net/mdio/mdio-bcm-unimac.c b/drivers/net/mdio/mdio-bcm-unimac.c
+index 80fb3b5b52ab..5f79f31220f2 100644
+--- a/drivers/net/mdio/mdio-bcm-unimac.c
++++ b/drivers/net/mdio/mdio-bcm-unimac.c
+@@ -21,8 +21,9 @@
+ #define MDIO_CMD		0x00
+ #define  MDIO_START_BUSY	(1 << 29)
+ #define  MDIO_READ_FAIL		(1 << 28)
+-#define  MDIO_RD		(2 << 26)
+-#define  MDIO_WR		(1 << 26)
++#define  MDIO_OP_SHIFT		26
++#define  MDIO_RD_C22		(2 << MDIO_OP_SHIFT)
++#define  MDIO_WR_C22		(1 << MDIO_OP_SHIFT)
+ #define  MDIO_PMD_SHIFT		21
+ #define  MDIO_PMD_MASK		0x1F
+ #define  MDIO_REG_SHIFT		16
+@@ -99,7 +100,8 @@ static int unimac_mdio_read(struct mii_bus *bus, int phy_id, int reg)
+ 		return ret;
+ 
+ 	/* Prepare the read operation */
+-	cmd = MDIO_RD | (phy_id << MDIO_PMD_SHIFT) | (reg << MDIO_REG_SHIFT);
++	cmd = MDIO_RD_C22 | (phy_id << MDIO_PMD_SHIFT) |
++		(reg << MDIO_REG_SHIFT);
+ 	unimac_mdio_writel(priv, cmd, MDIO_CMD);
+ 
+ 	/* Start MDIO transaction */
+@@ -139,7 +141,7 @@ static int unimac_mdio_write(struct mii_bus *bus, int phy_id,
+ 		return ret;
+ 
+ 	/* Prepare the write operation */
+-	cmd = MDIO_WR | (phy_id << MDIO_PMD_SHIFT) |
++	cmd = MDIO_WR_C22 | (phy_id << MDIO_PMD_SHIFT) |
+ 		(reg << MDIO_REG_SHIFT) | (0xffff & val);
+ 	unimac_mdio_writel(priv, cmd, MDIO_CMD);
+ 
+-- 
+2.56.1
+

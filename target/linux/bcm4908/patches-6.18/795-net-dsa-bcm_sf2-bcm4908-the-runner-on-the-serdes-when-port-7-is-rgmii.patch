@@ -1,0 +1,53 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] net: dsa: bcm_sf2: BCM4908: the Runner on the SerDes when port 7
+ is on the RGMII
+
+The crossbar of the BCM4908 connects internal port 7 of the switch and
+the Runner's internal port to the SerDes, the internal GPHY 4 or the
+RGMII. With port 7 on the SerDes, patch 704 parks the Runner on the
+RGMII, but with port 7 on the RGMII the Runner kept whatever was there:
+the bootloader's SerDes after a cold boot, the RGMII after a probe with
+port 7 on the SerDes. Then both internal ports sit on the RGMII and the
+WAN PHY behind the SerDes is reachable from neither. That happens when
+the switch is probed again with port 7 moved to the RGMII, which the
+Runner's driver does at run time once its microcode is up: until then
+the WAN stays on port 7, so it works without the microcode.
+
+Set the Runner on the SerDes in that case. The shift of the Runner's
+field also came from num_crossbar_int_ports instead of
+num_crossbar_ext_bits; both are 2 on the BCM4908, so nothing changes.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/dsa/bcm_sf2.c
++++ b/drivers/net/dsa/bcm_sf2.c
+@@ -546,15 +546,25 @@ static void bcm_sf2_crossbar_setup(struc
+ 			 * and our egress is corrupted (RX still works — the read side).
+ 			 * Park INT_RUNNER on the unused RGMII so only INT_P7 owns the WAN
+ 			 * serdes (2026-07-10, WAN-TX root cause). */
+-			shift = CROSSBAR_BCM4908_INT_RUNNER * priv->num_crossbar_int_ports;
++			shift = CROSSBAR_BCM4908_INT_RUNNER * priv->num_crossbar_ext_bits;
+ 			reg &= ~(mask << shift);
+ 			reg |= CROSSBAR_BCM4908_EXT_RGMII << shift;
+-		} else if (priv->int_phy_mask & BIT(7))
++		} else if (priv->int_phy_mask & BIT(7)) {
+ 			reg |= CROSSBAR_BCM4908_EXT_GPHY4 << shift;
+-		else if (phy_interface_mode_is_rgmii(priv->port_sts[7].mode))
++		} else if (phy_interface_mode_is_rgmii(priv->port_sts[7].mode)) {
+ 			reg |= CROSSBAR_BCM4908_EXT_RGMII << shift;
+-		else if (WARN(1, "Invalid port mode\n"))
++			/* INT_P7 on the RGMII (an external switch) leaves the SerDes, and
++			 * the PHY behind it, to the Runner. Set it rather than keep what
++			 * is there: after a probe with INT_P7 on the SerDes the Runner is
++			 * parked on the RGMII, and the switch can be probed again when
++			 * the Runner's driver takes the WAN over at run time.
++			 */
++			shift = CROSSBAR_BCM4908_INT_RUNNER * priv->num_crossbar_ext_bits;
++			reg &= ~(mask << shift);
++			reg |= CROSSBAR_BCM4908_EXT_SERDES << shift;
++		} else if (WARN(1, "Invalid port mode\n")) {
+ 			return;
++		}
+ 		break;
+ 	default:
+ 		return;

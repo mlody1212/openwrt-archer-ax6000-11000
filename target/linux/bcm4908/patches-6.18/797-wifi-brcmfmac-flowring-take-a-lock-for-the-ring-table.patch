@@ -24,7 +24,7 @@ just after the pointer was read is a use after free rather than an oops.
 
 Add a lock for hash[] and rings[]. It is held to add and to take away a ring,
 and by whoever finds a ring and uses it: the TX path from the lookup to the
-enqueue, the RX accounting, the per-station
+enqueue, the RX accounting, the ring requested for the Runner, the per-station
 counters and msgbuf_stats. brcmf_flowring_delete() takes the ring out of the
 table under it and frees the ring and its frames after. The callers that pick
 open rings to delete look under it and delete after it, since
@@ -253,7 +253,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	if (search) {
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
-@@ -1340,26 +1340,32 @@ static int brcmf_msgbuf_tx_queue_data(st
+@@ -1384,26 +1384,32 @@ static int brcmf_msgbuf_tx_queue_data(st
  	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
  	struct brcmf_flowring *flow = msgbuf->flow;
  	struct ethhdr *eh = (struct ethhdr *)(skb->data);
@@ -289,7 +289,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	force = ((queue_count % BRCMF_MSGBUF_TRICKLE_TXWORKER_THRS) == 0);
  	brcmf_msgbuf_schedule_txdata(msgbuf, flowid, force);
  
-@@ -1571,11 +1577,17 @@ static void brcmf_msgbuf_bcmc_restart_wo
+@@ -1652,11 +1658,17 @@ static void brcmf_msgbuf_bcmc_restart_wo
  	struct brcmf_msgbuf *msgbuf = container_of(work, struct brcmf_msgbuf,
  						   bcmc_restart_work);
  	struct brcmf_flowring *flow = msgbuf->flow;
@@ -309,7 +309,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  			brcmf_msgbuf_delete_flowring(msgbuf->drvr, i);
  	}
  }
-@@ -2326,16 +2338,31 @@ void brcmf_msgbuf_delete_flowring(struct
+@@ -2440,23 +2452,38 @@ void brcmf_msgbuf_delete_flowring(struct
  	struct brcmf_commonring *commonring;
  	struct brcmf_commonring *commonring_del = msgbuf->flowrings[flowid];
  	struct brcmf_flowring *flow = msgbuf->flow;
@@ -341,9 +341,17 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	brcmf_commonring_unlock(commonring_del);
 +	spin_unlock_irqrestore(&flow->table_lock, flags);
  
+ 	if (msgbuf->rnr_ops)
+ 		msgbuf->rnr_ops->ring_state(msgbuf->rnr_priv,
+ 					    flowid + BRCMF_H2D_MSGRING_FLOWRING_IDSTART,
+ 					    msgbuf->flowring_dma_handle[flowid],
+ 					    BRCMF_H2D_TXFLOWRING_MAX_ITEM,
+-					    brcmf_flowring_ifidx_get(flow, flowid),
++					    ifidx,
+ 					    test_bit(flowid, msgbuf->rnr_rings), false);
+ 
  	/* wait for commonring txflow finished */
- 	while (retry && atomic_read(&commonring_del->outstanding_tx)) {
-@@ -2363,8 +2390,7 @@ void brcmf_msgbuf_delete_flowring(struct
+@@ -2485,8 +2512,7 @@ void brcmf_msgbuf_delete_flowring(struct
  		}
  		msgbuf->tx_orphaned += left;
  		bphy_err(drvr, "flowring %u (ifidx %u, %pM): timed out waiting for txstatus: %u frames still out (counter %d), rp %u wp %u, oldest posted %u ms ago\n",
@@ -353,7 +361,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  			 left, atomic_read(&commonring_del->outstanding_tx),
  			 commonring_del->r_ptr, commonring_del->w_ptr,
  			 jiffies_to_msecs(oldest));
-@@ -2390,8 +2416,6 @@ void brcmf_msgbuf_delete_flowring(struct
+@@ -2512,8 +2538,6 @@ void brcmf_msgbuf_delete_flowring(struct
  
  	delete = (struct msgbuf_tx_flowring_delete_req *)ret_ptr;
  
@@ -362,7 +370,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	delete->msg.msgtype = MSGBUF_TYPE_FLOW_RING_DELETE;
  	delete->msg.ifidx = ifidx;
  	delete->msg.request_id = 0;
-@@ -2421,6 +2445,7 @@ static int brcmf_msgbuf_stats_read(struc
+@@ -2543,6 +2567,7 @@ static int brcmf_msgbuf_stats_read(struc
  	u16 i;
  	struct brcmf_flowring_ring *ring;
  	struct brcmf_flowring_hash *hash;
@@ -370,7 +378,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  
  	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
  	seq_printf(seq, "h2d_ctl_submit: rp %4u, wp %4u, depth %4u\n",
-@@ -2489,11 +2514,12 @@ static int brcmf_msgbuf_stats_read(struc
+@@ -2611,11 +2636,12 @@ static int brcmf_msgbuf_stats_read(struc
  		   BRCMF_H2D_TXFLOWRING_MAX_ITEM);
  	seq_puts(seq, "Active flowrings:\n");
  	for (i = 0; i < msgbuf->flow->nrofrings; i++) {
@@ -385,8 +393,8 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
 +		}
  		commonring = msgbuf->flowrings[i];
  		hash = &msgbuf->flow->hash[ring->hash_id];
- 		seq_printf(seq, "id %3u: rp %4u, wp %4u, qlen %4u, blocked %u, out %d, dropped %u\n"
-@@ -2503,6 +2529,7 @@ static int brcmf_msgbuf_stats_read(struc
+ 		/* the value now, not the one of the last time the ring was full */
+@@ -2630,6 +2656,7 @@ static int brcmf_msgbuf_stats_read(struc
  				atomic_read(&commonring->outstanding_tx),
  				ring->tail_dropped,
  				hash->ifidx, hash->fifo, hash->mac);
@@ -394,3 +402,43 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	}
  
  	return 0;
+@@ -2802,7 +2829,8 @@ int brcmf_msgbuf_rnr_flow_ring(struct br
+ {
+ 	struct brcmf_msgbuf *msgbuf;
+ 	struct brcmf_msgbuf_work_item *create;
+-	unsigned long flags;
++	struct brcmf_flowring_ring *ring;
++	unsigned long flags, tflags;
+ 	u8 mac[ETH_ALEN];
+ 	u32 flowid;
+ 
+@@ -2812,17 +2840,25 @@ int brcmf_msgbuf_rnr_flow_ring(struct br
+ 	if (!msgbuf->rnr_tx)
+ 		return -ENODEV;
+ 	ether_addr_copy(mac, da);
++	create = kzalloc(sizeof(*create), GFP_ATOMIC);
++	if (!create)
++		return -ENOMEM;
++	spin_lock_irqsave(&msgbuf->flow->table_lock, tflags);
+ 	flowid = brcmf_flowring_lookup(msgbuf->flow, mac, BRCMF_RNR_PRIO, ifp->ifidx);
+ 	if (flowid != BRCMF_FLOWRING_INVALID_ID) {
+-		if (msgbuf->flow->rings[flowid]->status != RING_OPEN)
++		ring = msgbuf->flow->rings[flowid];
++		if (!ring || ring->status != RING_OPEN) {
++			spin_unlock_irqrestore(&msgbuf->flow->table_lock, tflags);
++			kfree(create);
+ 			return -EAGAIN;
++		}
++		spin_unlock_irqrestore(&msgbuf->flow->table_lock, tflags);
++		kfree(create);
+ 		*ring_id = flowid + BRCMF_H2D_MSGRING_FLOWRING_IDSTART;
+ 		return 0;
+ 	}
+-	create = kzalloc(sizeof(*create), GFP_ATOMIC);
+-	if (!create)
+-		return -ENOMEM;
+ 	flowid = brcmf_flowring_create(msgbuf->flow, mac, BRCMF_RNR_PRIO, ifp->ifidx);
++	spin_unlock_irqrestore(&msgbuf->flow->table_lock, tflags);
+ 	if (flowid >= msgbuf->max_flowrings) {
+ 		kfree(create);
+ 		return -ENOSPC;

@@ -105,7 +105,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	struct brcmf_skb_reorder_data *rd;
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
-@@ -1444,6 +1444,14 @@ brcmf_msgbuf_add_peer(struct brcmf_pub *
+@@ -1488,6 +1488,14 @@ brcmf_msgbuf_add_peer(struct brcmf_pub *
  	brcmf_flowring_add_peer(msgbuf->flow, ifidx, peer);
  }
  
@@ -120,7 +120,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  
  static void
  brcmf_msgbuf_process_ioctl_complete(struct brcmf_msgbuf *msgbuf, void *buf)
-@@ -2632,6 +2640,7 @@ int brcmf_proto_msgbuf_attach(struct brc
+@@ -3015,6 +3023,7 @@ int brcmf_proto_msgbuf_attach(struct brc
  	drvr->proto->delete_peer = brcmf_msgbuf_delete_peer;
  	drvr->proto->add_tdls_peer = brcmf_msgbuf_add_tdls_peer;
  	drvr->proto->add_peer = brcmf_msgbuf_add_peer;

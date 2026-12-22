@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# The image with the WAN socket on the Runner: its connections belong in hardware.
+[ -e /proc/device-tree/runner@82200000/phy-handle ] || exit 0
+uci -q batch <<-UCI
+	set firewall.@defaults[0].flow_offloading='1'
+	set firewall.@defaults[0].flow_offloading_hw='1'
+	commit firewall
+UCI
+exit 0

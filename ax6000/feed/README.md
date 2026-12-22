@@ -11,6 +11,7 @@ to `feeds.conf`, then run `./scripts/feeds update ax6000 && ./scripts/feeds inst
 | package | LuCI page | what it does |
 |---|---|---|
 | `luci-app-ports` | Network → Ports | port panel, port settings as on a TL-SG108E, statistics; carries the backend `/usr/sbin/ax6000-ports` |
+| `luci-app-runner` | Network → Runner | the Runner (hardware NAT): its state, the restarts by its watchdog and why, its settings; needs `kmod-bcm4908-rdp` |
 | `luci-app-bcm53134` | Network → Switch LAN5-8 (53134) | per-port VLANs on the second switch (LAN5–8) |
 | `luci-app-ledcenter` | System → LEDs (AX6000) | LED colours/animations for the system states, current state |
 | `luci-app-buttons` | System → Buttons | actions of the physical buttons |

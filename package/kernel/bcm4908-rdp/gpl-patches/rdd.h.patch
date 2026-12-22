@@ -1,0 +1,16 @@
+--- a/rdd.h
++++ b/rdd.h
+@@ -68,7 +68,13 @@
+ #define PHYS_TO_VIRT(_addr)             (_addr)
+ #endif
+ 
++/* The NAT tables of this port are in memremap()ed reserved memory, which VIRT_TO_PHYS() cannot translate. */
++#if defined(__KERNEL__)
++uint32_t rdp_tables_virt_to_phys(const void *addr);
++#define RDD_VIRT_TO_PHYS(_addr) rdp_tables_virt_to_phys((const void *)(_addr))
++#else
+ #define RDD_VIRT_TO_PHYS(_addr) VIRT_TO_PHYS(_addr)
++#endif
+ 
+ #ifndef __PACKING_ATTRIBUTE_STRUCT_END__
+ #include "packing.h"

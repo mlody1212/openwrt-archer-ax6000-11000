@@ -36,7 +36,16 @@ bcm4908_setup_interfaces()
 			ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 sw" "lan4"
 			;;
 		*)
-			ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "wan"
+			# With the Runner in the device tree, its driver takes the WAN socket off
+			# SF2 port 7 once its microcode is up (or the device tree has it there,
+			# ax6000/optional/792), and port 7 becomes "sw" to the 53134 (sockets 5-8).
+			# Listed from the first start: without the microcode there is no "sw",
+			# netifd leaves it out and LAN1-4 work as usual.
+			if [ -d /proc/device-tree/runner@82200000 ]; then
+				ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4 sw" "wan"
+			else
+				ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "wan"
+			fi
 			;;
 		esac
 		;;

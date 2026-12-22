@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# BCM4908 Runner (RDP) datapath driver: our glue (rdp_*.c, shim/) + Broadcom's GPL
+# rdd/rdp_subsystem code (gpl/, made by ../prepare-gpl.sh).
+# RDP_GPL: bcm490x/bcm963xx_router of TP-Link's AX6000 v1 GPL code of 2026-11 (set by ../Makefile)
+RDP_T := $(RDP_GPL)/rdp/projects/WL4908/target
+
+# not built: simulator, the shell of dhd_helper, GSO, WLAN multicast
+RDP_GPL_OUT := rdd_simulator.c rdd_dhd_helper_shell.c rdd_gso.c rdd_wlan_mcast.c
+
+obj-m := bcm4908-rdp.o
+bcm4908-rdp-y := rdp_main.o rdp_cfgdump.o rdp_glue.o rdp_fpm.o rdp_rx.o rdp_tx.o rdp_net.o rdp_lan.o rdp_flow.o \
+	rdp_wan.o \
+	$(patsubst %.c,gpl/%.o,$(filter-out $(RDP_GPL_OUT),$(notdir $(wildcard $(src)/gpl/*.c))))
+
+ccflags-y := -DWL4908 -DCONFIG_BCM4908 -DCONFIG_BCM94908 -D_BYTE_ORDER_LITTLE_ENDIAN_ -DFIRMWARE_LITTLE_ENDIAN \
+	-DCONFIG_BCM_SPDSVC_SUPPORT -DCONFIG_DHD_RUNNER -DRUNNER_FPM_ALLOC -DDHD_FPM_ALLOC \
+	-DCONFIG_WLAN_MCAST -DDS_SRAM_TX_QUEUES -DUS_SRAM_TX_QUEUES -DUSE_SOC_BASE_ADDR \
+	-DCONFIG_BOND_LAN_WAN_PORTS -DCONFIG_MULTI_WAN_SUPPORT -DINGRESS_CLASS -DINGRESS_FILTERS \
+	-DCONFIG_BCM_FPM_POOL_NUM=2 -DUSE_BDMF_SHELL -DLINUX_KERNEL \
+	-include $(src)/shim/kompat.h \
+	-I$(src)/shim -I$(src)/gpl -I$(src) \
+	-I$(RDP_T)/rdpa_gpl -I$(RDP_T)/bdmf/framework -I$(RDP_T)/bdmf/system \
+	-I$(RDP_T)/bdmf/system/linux -I$(RDP_T)/bdmf/shell \
+	-I$(RDP_GPL)/shared/opensource/include/bcm963xx -I$(RDP_GPL)/shared/opensource/include/rdp \
+	-I$(RDP_GPL)/bcmdrivers/opensource/include/bcm963xx \
+	-Wno-error -Wno-missing-prototypes -Wno-missing-declarations -Wno-ignored-qualifiers
+
+# Wi-Fi through the Runner needs the interface of brcmfmac to it (kernel patch 794); without it the radios stay with the CPU
+RDP_WIFI_HDR ?= $(srctree)/include/linux/brcmf_rnr.h
+ifneq ($(wildcard $(RDP_WIFI_HDR)),)
+bcm4908-rdp-y += rdp_dhd.o
+ccflags-y += -DRDP_WIFI
+endif
+
+# the commands of the lab (raw reads and writes of the Runner and the switch, test flows) only in a test build: RDP_TEST=1
+ifeq ($(RDP_TEST),1)
+bcm4908-rdp-y += rdp_fc_test_lab.o
+ccflags-y += -DRDP_TEST
+else
+bcm4908-rdp-y += rdp_fc_test.o
+endif

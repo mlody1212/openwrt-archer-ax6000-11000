@@ -1,0 +1,162 @@
+--- a/rdd_tm.c
++++ b/rdd_tm.c
+@@ -48,6 +48,25 @@
+ extern rdpa_bpm_buffer_size_t g_bpm_buffer_size;
+ 
+ static uint32_t                                     api_first_time_call_ds_rate_limiter = LILAC_RDD_TRUE;
++static uint32_t rdd_first_call_tm_0 = LILAC_RDD_TRUE;
++static uint32_t rdd_first_call_tm_1 = LILAC_RDD_TRUE;
++static uint32_t rdd_first_call_tm_2 = LILAC_RDD_TRUE;
++static uint32_t rdd_first_call_tm_3 = LILAC_RDD_TRUE;
++static uint32_t rdd_first_call_tm_4[ 2 ] = { LILAC_RDD_TRUE, LILAC_RDD_TRUE };
++static uint32_t policer_number_of_connected_wan_channels = 0;
++
++/* the Runner can be restarted: its timers have to be set up again */
++void rdd_tm_restart_clear ( void )
++{
++    api_first_time_call_ds_rate_limiter = LILAC_RDD_TRUE;
++    rdd_first_call_tm_0 = LILAC_RDD_TRUE;
++    rdd_first_call_tm_1 = LILAC_RDD_TRUE;
++    rdd_first_call_tm_2 = LILAC_RDD_TRUE;
++    rdd_first_call_tm_3 = LILAC_RDD_TRUE;
++    rdd_first_call_tm_4[ 0 ] = LILAC_RDD_TRUE;
++    rdd_first_call_tm_4[ 1 ] = LILAC_RDD_TRUE;
++    policer_number_of_connected_wan_channels = 0;
++}
+ 
+ #if !defined(RDD_BASIC)
+ static uint16_t ds_free_packet_descriptors_pool_guaranteed_pool_size = DS_FREE_PACKET_DESCRIPTOR_POOL_MIN_GUARANTEED_POOL_SIZE;
+@@ -298,7 +317,6 @@
+                                              RDD_US_PEAK_SCHEDULING_MODE  xi_peak_scheduling_mode )
+ {
+     BL_LILAC_RDD_ERROR_DTE  rdd_error;
+-    static uint32_t         api_first_time_call = LILAC_RDD_TRUE;
+ 
+     /* check the validity of the input parameters - wan channel index */
+     if ( xi_wan_channel_id > RDD_WAN_CHANNEL_39 )
+@@ -315,11 +333,11 @@
+         rdd_error = f_rdd_wan_channel_8_39_config ( xi_wan_channel_id, xi_schedule, xi_peak_scheduling_mode );
+     }
+ 
+-    if ( ( xi_schedule == RDD_WAN_CHANNEL_SCHEDULE_RATE_CONTROL ) && ( api_first_time_call ) )
++    if ( ( xi_schedule == RDD_WAN_CHANNEL_SCHEDULE_RATE_CONTROL ) && ( rdd_first_call_tm_0 ) )
+     {
+         f_rdd_us_rate_controller_timer_set ();
+ 
+-        api_first_time_call = LILAC_RDD_FALSE;
++        rdd_first_call_tm_0 = LILAC_RDD_FALSE;
+     }
+ 
+     return ( rdd_error );
+@@ -375,7 +393,6 @@
+     BL_LILAC_RDD_RATE_LIMITER_MODE_DTE                     rate_limiter_mode;
+     uint16_t                                               entry_wan_channel_descriptor_address;
+     uint16_t                                               wan_channel_pointer_index;
+-    static uint32_t                                        policer_number_of_connected_wan_channels = 0;
+     BL_LILAC_RDD_ERROR_DTE                                 rdd_error;
+ #if !defined(FIRMWARE_INIT)
+     unsigned long                                          flags;
+@@ -1427,7 +1444,6 @@
+     RDD_US_RATE_LIMITER_TABLE_DTS    *rate_limiter_table_ptr;
+     RDD_RATE_LIMITER_ENTRY_DTS    *rate_limiter_entry_ptr;
+     uint32_t                      bridge_port_index;
+-    static uint32_t               api_first_time_call = LILAC_RDD_TRUE;
+     uint32_t                      exponent_index;
+     uint32_t                      exponent_list[] = { 0, UPSTREAM_QUASI_POLICER_EXPONENT };
+ 
+@@ -1450,7 +1466,7 @@
+     RDD_RATE_LIMITER_ENTRY_ALLOCATED_BUDGET_WRITE ( xi_allocated_budget, rate_limiter_entry_ptr );
+     RDD_RATE_LIMITER_ENTRY_ALLOCATED_BUDGET_EXP_WRITE ( exponent_index, rate_limiter_entry_ptr );
+ 
+-    if ( api_first_time_call )
++    if ( rdd_first_call_tm_1 )
+     {
+ #if !defined(FIRMWARE_INIT)
+         RUNNER_REGS_1_CFG_TIMER_TARGET_READ ( runner_timer_target_register );
+@@ -1464,7 +1480,7 @@
+         rdd_timer_task_config ( rdpa_dir_us, 100, UPSTREAM_QUASI_BUDGET_ALLOCATE_CODE_ID );
+ #endif
+ 
+-        api_first_time_call = LILAC_RDD_FALSE;
++        rdd_first_call_tm_1 = LILAC_RDD_FALSE;
+     }
+ 
+     return ( BL_LILAC_RDD_OK );
+@@ -1497,7 +1513,6 @@
+ #endif
+     RDD_US_RATE_LIMITER_TABLE_DTS    *rate_limiter_table_ptr;
+     RDD_RATE_LIMITER_ENTRY_DTS    *rate_limiter_entry_ptr;
+-    static uint32_t               api_first_time_call = LILAC_RDD_TRUE;
+     uint32_t                      rate;
+     uint32_t                      limit;
+     uint32_t                      exponent_index;
+@@ -1531,7 +1546,7 @@
+     RDD_RATE_LIMITER_ENTRY_ALLOCATED_BUDGET_WRITE ( rate, rate_limiter_entry_ptr );
+     RDD_RATE_LIMITER_ENTRY_ALLOCATED_BUDGET_EXP_WRITE ( exponent_index, rate_limiter_entry_ptr );
+ 	
+-    if ( api_first_time_call )
++    if ( rdd_first_call_tm_2 )
+     {
+ #if !defined(FIRMWARE_INIT)
+         RUNNER_REGS_1_CFG_TIMER_TARGET_READ ( runner_timer_target_register );
+@@ -1545,7 +1560,7 @@
+         rdd_timer_task_config ( rdpa_dir_us, 400, UPSTREAM_RATE_LIMITER_BUDGET_ALLOCATE_CODE_ID );
+ #endif
+ 
+-        api_first_time_call = LILAC_RDD_FALSE;
++        rdd_first_call_tm_2 = LILAC_RDD_FALSE;
+     }
+ 
+     return ( BL_LILAC_RDD_OK );
+@@ -1663,7 +1678,6 @@
+     uint32_t                            mantissa;
+     uint32_t                            exponent;
+     uint32_t                            exponent_list[] = { 0, 1, 2, 3 };
+-    static uint32_t                     api_first_time_call = LILAC_RDD_TRUE;
+     BL_LILAC_RDD_ERROR_DTE              rdd_status;
+ 
+     /* check the validity of the input parameters - emac id */
+@@ -1727,7 +1741,7 @@
+     RDD_INGRESS_RATE_LIMITER_ENTRY_BBH_RX_ADDRESS_WRITE ( g_bbh_peripheral_eth_rx[ xi_emac_id ], rate_limiter_entry_ptr );
+ 
+     /* activate timer task */
+-    if ( api_first_time_call )
++    if ( rdd_first_call_tm_3 )
+     {
+ #if !defined(FIRMWARE_INIT)
+         RUNNER_REGS_1_CFG_TIMER_TARGET_READ ( runner_timer_target_register );
+@@ -1746,7 +1760,7 @@
+             return ( rdd_status );
+         }
+ 
+-        api_first_time_call = LILAC_RDD_FALSE;
++        rdd_first_call_tm_3 = LILAC_RDD_FALSE;
+     }
+ 
+     return ( BL_LILAC_RDD_OK );
+@@ -1769,7 +1783,6 @@
+     uint32_t                               commited_rate;
+     uint32_t                               exponent_index;
+     uint32_t                               exponent_list[] = { 0, POLICER_EXPONENT };
+-    static uint32_t                        api_first_time_call[ 2 ] = { LILAC_RDD_TRUE, LILAC_RDD_TRUE };
+ 
+     if ( xi_policer_id > BL_LILAC_RDD_POLICER_15 )
+     {
+@@ -1814,7 +1827,7 @@
+ 
+     RDD_SYSTEM_CONFIGURATION_ACTIVE_POLICERS_VECTOR_WRITE ( active_policers_vector, bridge_cfg_register );
+ 
+-    if ( api_first_time_call [ xi_direction ])
++    if ( rdd_first_call_tm_4 [ xi_direction ])
+     {
+ #if defined(FIRMWARE_INIT)
+         RDD_SYSTEM_CONFIGURATION_POLICERS_PERIOD_WRITE ( 100, bridge_cfg_register );
+@@ -1853,7 +1866,7 @@
+             RUNNER_REGS_1_CFG_CPU_WAKEUP_WRITE ( runner_cpu_wakeup_register );
+         }
+ #endif
+-        api_first_time_call [ xi_direction ] = LILAC_RDD_FALSE;
++        rdd_first_call_tm_4 [ xi_direction ] = LILAC_RDD_FALSE;
+     }
+ 
+     return ( BL_LILAC_RDD_OK );

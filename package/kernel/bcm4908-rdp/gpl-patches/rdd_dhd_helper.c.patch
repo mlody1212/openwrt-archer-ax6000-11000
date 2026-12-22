@@ -1,0 +1,20 @@
+--- a/rdd_dhd_helper.c
++++ b/rdd_dhd_helper.c
+@@ -657,14 +657,10 @@
+     } /* switch item_type */
+ }
+ 
+-#if !defined(FIRMWARE_INIT)
+-#define DHD_VTOP(val) (uint32_t)VIRT_TO_PHYS(val)
++/* rdp_dhd.c passes the addresses as the Runner sees them */
++#define DHD_VTOP(val) (uint32_t)(uintptr_t)val
++/* the backup queues lie in the reserved DDR of the tables, as in the SDK */
+ #define BQ_VTOP(val)  (bdmf_phys_addr_t)RDD_VIRT_TO_PHYS((void *)(val))
+-#else
+-#define DHD_VTOP(val) (uint32_t)val
+-uint8_t * g_backup_queues_mem_phys_addr;
+-#define BQ_VTOP(val)  (bdmf_phys_addr_t)(( (uint32_t)val - (uint32_t)g_backup_queues_mem_virt_addr ) + (uint32_t)g_backup_queues_mem_phys_addr)
+-#endif
+ 
+ int rdd_dhd_hlp_cfg(uint32_t radio_idx, rdpa_dhd_init_cfg_t *init_cfg, int enable)
+ {

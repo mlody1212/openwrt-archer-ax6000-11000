@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# EXPERIMENTAL: the driver of the Runner (package/kernel/bcm4908-rdp/README.md) and its LuCI page
+CONFIG_PACKAGE_kmod-bcm4908-rdp=y
+CONFIG_PACKAGE_luci-app-runner=y

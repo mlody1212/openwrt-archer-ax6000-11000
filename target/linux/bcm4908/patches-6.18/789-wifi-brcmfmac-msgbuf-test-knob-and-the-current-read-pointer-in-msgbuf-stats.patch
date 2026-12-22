@@ -13,7 +13,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
 ---
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
-@@ -107,6 +107,13 @@
+@@ -107,6 +107,13 @@ MODULE_PARM_DESC(bcmc_stall_ms,
  
  #define BRCMF_MSGBUF_BCMC_RESTART_INTERVAL	(60 * HZ)
  
@@ -27,7 +27,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  /*
   * Frames still out when their flowring went away. brcmf_msgbuf_delete_flowring()
   * waits up to 100 ms for their TX status and then gives up on them; the
-@@ -1123,6 +1130,10 @@
+@@ -1145,6 +1152,10 @@ static void brcmf_msgbuf_txflow(struct b
  	u16 dma_offset;
  	u16 hdr_len;
  
@@ -38,7 +38,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	commonring = msgbuf->flowrings[flowid];
  	if (!brcmf_commonring_write_available(commonring))
  		return;
-@@ -2068,6 +2079,8 @@
+@@ -2093,6 +2104,8 @@ brcmf_msgbuf_process_flow_ring_create_re
  		  status);
  
  	brcmf_flowring_open(msgbuf->flow, flowid);
@@ -47,7 +47,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  
  	brcmf_msgbuf_schedule_txdata(msgbuf, flowid, true);
  }
-@@ -2468,6 +2481,11 @@
+@@ -2496,6 +2509,11 @@ static int brcmf_msgbuf_stats_read(struc
  			continue;
  		commonring = msgbuf->flowrings[i];
  		hash = &msgbuf->flow->hash[ring->hash_id];

@@ -1,0 +1,14 @@
+{
+	"luci-app-runner": {
+		"description": "Grant access to the settings and the state of the Runner (bcm4908-rdp)",
+		"read": {
+			"file": {
+				"/usr/libexec/luci-runner": [ "exec" ]
+			},
+			"uci": [ "bcm4908-rdp" ]
+		},
+		"write": {
+			"uci": [ "bcm4908-rdp" ]
+		}
+	}
+}

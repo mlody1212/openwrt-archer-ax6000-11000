@@ -24,7 +24,7 @@ background CAC and dfs_cac stays false, so both checks keep running
 there. dfs_cac is written with WRITE_ONCE() now, as the checks read it
 from the poll work.
 
-Tested on #1 on 11 Dec 2026: AP on channel 132 again, 2000 broadcasts
+Tested on an Archer AX6000 v1 on 11 Dec 2026: AP on channel 132 again, 2000 broadcasts
 from the LAN during the 60 s CAC, no stall found and no flowring
 restarted; the frames went out after the CAC (2049 TX completions), and
 3000 more after it gave no stall either.
@@ -89,7 +89,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  again:
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
-@@ -24,6 +24,7 @@
+@@ -26,6 +26,7 @@
  #include "commonring.h"
  #include "flowring.h"
  #include "bus.h"
@@ -97,8 +97,8 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  #include "tracepoint.h"
  
  
-@@ -1620,6 +1621,21 @@ brcmf_msgbuf_process_txstatus(struct brc
- 			 skb, true);
+@@ -1713,6 +1714,21 @@ static u32 brcmf_msgbuf_rnr_tx_complete(
+ 	return done;
  }
  
 +/* During the CAC of an access point on a radar channel the firmware sends
@@ -119,7 +119,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  /* Release the frames of deleted flowrings the firmware has not completed
   * within brcmf_tx_orphan_ms of posting. Runs where TX completions are
   * processed (rx_trigger), so a completion never races with it; the slot is
-@@ -1633,7 +1649,17 @@ static void brcmf_msgbuf_bcmc_stall_chec
+@@ -1726,7 +1742,17 @@ static void brcmf_msgbuf_bcmc_stall_chec
  	u32 limit = msecs_to_jiffies(READ_ONCE(brcmf_bcmc_stall_ms));
  	u16 i;
  
@@ -138,13 +138,13 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  		return;
  	for (i = 0; i < flow->nrofrings; i++) {
  		ring = flow->rings[i];
-@@ -2416,8 +2442,11 @@ static void brcmf_msgbuf_txcpl_stall_che
+@@ -2517,8 +2543,11 @@ static void brcmf_msgbuf_txcpl_stall_che
  	u32 out, n, freed;
  	u16 i;
  
--	if (!limit) {
+-	if (!limit || msgbuf->rnr_tx) {
 -		/* turned off, also in the middle of a stall: send again */
-+	if (!limit || brcmf_msgbuf_in_cac(msgbuf)) {
++	if (!limit || msgbuf->rnr_tx || brcmf_msgbuf_in_cac(msgbuf)) {
 +		/* turned off, also in the middle of a stall: send again; during
 +		 * a CAC the AP sends nothing at all, and once it is over
 +		 * txcpl_stall_ms counts from there

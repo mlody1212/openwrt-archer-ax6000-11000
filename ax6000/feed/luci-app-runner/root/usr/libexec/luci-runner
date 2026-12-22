@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+# Read-only state of the Runner for its LuCI page: the counters of the driver, one "name=value" per line;
+# "loaded=0" while the datapath is not up (no module, or no microcode), with what the page needs to say why.
+P=/sys/module/bcm4908_rdp/parameters
+fwdir=rdp
+[ -r $P/fwdir ] && fwdir=$(cat $P/fwdir)
+echo "module=$([ -d /sys/module/bcm4908_rdp ] && echo 1 || echo 0)"
+echo "fwdir=$fwdir"
+echo "fw_files=$(ls /lib/firmware/$fwdir/wl4908_runner_*.bin 2>/dev/null | wc -l)"
+echo "wan_on_runner=$([ -e /proc/device-tree/runner@82200000/phy-handle ] && echo 1 || echo 0)"
+# the SQM queues the init script of the driver turned the forwarding in hardware off for
+echo "sqm=$(cat /var/run/bcm4908-rdp.sqm 2>/dev/null)"
+if [ -r /proc/bcm4908-rdp ]; then
+	echo loaded=1
+	grep -vE '^(flow |tos_miss )' /proc/bcm4908-rdp
+else
+	echo loaded=0
+fi

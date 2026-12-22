@@ -268,7 +268,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
-@@ -123,6 +123,14 @@ module_param_named(tx_orphan_ms, brcmf_t
+@@ -132,6 +132,14 @@ module_param_named(tx_orphan_ms, brcmf_t
  MODULE_PARM_DESC(tx_orphan_ms,
  		 "msgbuf: release a frame of a deleted flowring the firmware has not completed after this many ms (0: never; default 60000)");
  
@@ -283,7 +283,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  struct msgbuf_common_hdr {
  	u8				msgtype;
  	u8				ifidx;
-@@ -355,6 +363,7 @@ struct brcmf_msgbuf {
+@@ -374,6 +382,7 @@ struct brcmf_msgbuf {
  	u64 tx_cow_fail;	/* skb_cow_head() failed -> frame dropped */
  	u64 tx_no_pktid;	/* pktid pool exhausted */
  	u64 tx_ring_full;	/* a station's ring did not drain -> frame dropped */
@@ -291,7 +291,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	unsigned long stall_check_next;
  	struct work_struct bcmc_restart_work;
  	unsigned long bcmc_restart_next;
-@@ -1350,6 +1359,12 @@ static int brcmf_msgbuf_tx_queue_data(st
+@@ -1394,6 +1403,12 @@ static int brcmf_msgbuf_tx_queue_data(st
  	flowid = brcmf_flowring_lookup(flow, eh->h_dest,
  				       brcmf_msgbuf_txprio(msgbuf, skb), ifidx);
  	if (flowid == BRCMF_FLOWRING_INVALID_ID) {
@@ -304,7 +304,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  		flowid = brcmf_msgbuf_flowring_create(msgbuf, ifidx, skb);
  		if (flowid == BRCMF_FLOWRING_INVALID_ID) {
  			spin_unlock_irqrestore(&flow->table_lock, flags);
-@@ -1422,6 +1437,15 @@ brcmf_msgbuf_add_tdls_peer(struct brcmf_
+@@ -1466,6 +1481,15 @@ brcmf_msgbuf_add_tdls_peer(struct brcmf_
  
  
  static void
@@ -320,7 +320,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  brcmf_msgbuf_process_ioctl_complete(struct brcmf_msgbuf *msgbuf, void *buf)
  {
  	struct msgbuf_ioctl_resp_hdr *ioctl_resp;
-@@ -2482,6 +2506,8 @@ static int brcmf_msgbuf_stats_read(struc
+@@ -2604,6 +2628,8 @@ static int brcmf_msgbuf_stats_read(struc
  		   msgbuf->tx_no_pktid);
  	seq_printf(seq, "tx_ring_full:  %llu   (station's ring not draining -> drop)\n",
  		   msgbuf->tx_ring_full);
@@ -329,7 +329,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	seq_printf(seq, "bcmc_restarts: %llu   (broadcast flowring restarted, bcmc_stall_ms %u)\n",
  		   msgbuf->bcmc_restarts, brcmf_bcmc_stall_ms);
  	{
-@@ -2599,6 +2625,7 @@ int brcmf_proto_msgbuf_attach(struct brc
+@@ -2982,6 +3008,7 @@ int brcmf_proto_msgbuf_attach(struct brc
  	drvr->proto->configure_addr_mode = brcmf_msgbuf_configure_addr_mode;
  	drvr->proto->delete_peer = brcmf_msgbuf_delete_peer;
  	drvr->proto->add_tdls_peer = brcmf_msgbuf_add_tdls_peer;

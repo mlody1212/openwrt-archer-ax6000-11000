@@ -1,0 +1,31 @@
+--- a/rdd_shell.c
++++ b/rdd_shell.c
+@@ -193,8 +193,8 @@
+ static void p_lilac_rdd_check_lists_ds_queues(bdmf_session_handle, uint8_t);
+ static void p_lilac_rdd_check_lists_us_free_pool(bdmf_session_handle, uint8_t);
+ static void p_lilac_rdd_check_lists_us_queues(bdmf_session_handle, uint8_t);
+-static int p_lilac_rdd_print_tables_list(bdmf_session_handle session, const bdmfmon_cmd_parm_t parm[], uint16_t n_parms);
+-static int p_lilac_rdd_print_table_entries(bdmf_session_handle session, const bdmfmon_cmd_parm_t parm[], uint16_t n_parms);
++int p_lilac_rdd_print_tables_list(bdmf_session_handle session, const bdmfmon_cmd_parm_t parm[], uint16_t n_parms);
++int p_lilac_rdd_print_table_entries(bdmf_session_handle session, const bdmfmon_cmd_parm_t parm[], uint16_t n_parms);
+ static uint32_t p_lilac_rdd_check_lists_get_list_size(bdmf_session_handle session,
+                                                       uint16_t xi_head_address,
+                                                       uint16_t xi_tail_address,
+@@ -3219,7 +3219,7 @@
+     return str;
+ }
+ 
+-static int p_lilac_rdd_print_tables_list(bdmf_session_handle session, const bdmfmon_cmd_parm_t parm[], uint16_t n_parms)
++int p_lilac_rdd_print_tables_list(bdmf_session_handle session, const bdmfmon_cmd_parm_t parm[], uint16_t n_parms)
+ {
+     TABLE_STRUCT *tbl;
+     DUMP_RUNNERREG_STRUCT *tbl_ctx;
+@@ -3267,7 +3267,7 @@
+     return 0;
+ }
+ 
+-static int p_lilac_rdd_print_table_entries(bdmf_session_handle session, const bdmfmon_cmd_parm_t parm[], uint16_t n_parms)
++int p_lilac_rdd_print_table_entries(bdmf_session_handle session, const bdmfmon_cmd_parm_t parm[], uint16_t n_parms)
+ {
+     TABLE_STRUCT *tbl;
+     DUMP_RUNNERREG_STRUCT *tbl_ctx;

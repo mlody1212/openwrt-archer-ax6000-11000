@@ -1,0 +1,13 @@
+--- a/rdd_router.c
++++ b/rdd_router.c
+@@ -199,7 +199,9 @@
+ 
+     memset(ContextContTableBase, 0x00, CONTEXT_CONTINUATION_TABLE_BYTE_SIZE);
+ 
+-    g_free_flow_entries = (uint32_t *) bdmf_alloc(RDD_FLOW_ENTRIES_SIZE * sizeof(uint32_t));
++    /* the Runner can be restarted: the table stays */
++    if (!g_free_flow_entries)
++        g_free_flow_entries = (uint32_t *) bdmf_alloc(RDD_FLOW_ENTRIES_SIZE * sizeof(uint32_t));
+     g_free_flow_entries_number = RDD_FLOW_ENTRIES_SIZE;
+     g_free_flow_entries_head = 0;
+     memset(g_free_flow_entries, 0, RDD_FLOW_ENTRIES_SIZE * sizeof(uint32_t));

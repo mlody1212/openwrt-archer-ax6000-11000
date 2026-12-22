@@ -1,0 +1,27 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] arm64: dts: bcm4908: the Runner's clock
+
+The Runner of the BCM4908 runs at 800 MHz. Its driver took the clock from
+CFG_GLOBAL_CTRL.micro_sec_val, which CFE leaves at the register's reset value
+(351 MHz), so the microcode's microsecond, and every timer task built on it,
+ran 2.28 times too fast. Found with the upload limiter: limits of 20, 100 and
+500 Mbit/s let 43, 216 and 939 Mbit/s through; with 800 MHz they let 19, 95 and
+472 Mbit/s of TCP through (the rest is header overhead), and hardware NAT still
+forwards a download at 916 Mbit/s with the CPU 95 % idle.
+
+Say so in the device tree, where the SoC's values go; the driver takes it when
+its runner_mhz parameter is not given.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-runner.dtsi
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-runner.dtsi
+@@ -62,6 +62,8 @@
+ 		power-domains = <&pmb BCM_PMB_FPM>;
+ 		memory-region = <&runner_buffer>, <&runner_flow>;
+ 		memory-region-names = "buffer", "flow";
++		/* not CFE's: it leaves micro_sec_val at its reset value (351) */
++		brcm,runner-clock-mhz = <800>;
+ 		status = "disabled";
+ 	};
+ };

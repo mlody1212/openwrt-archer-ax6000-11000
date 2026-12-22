@@ -20,7 +20,7 @@ takes the bus down first, so the later ones fail at once.
 brcmf_pcie_setup() sets the state UP again and starts the console timer
 once the firmware is up.
 
-Tested on #1 on 11 Dec 2026, 5 GHz AP on channel 132, broadcasts from the
+Tested on an Archer AX6000 v1 on 11 Dec 2026, 5 GHz AP on channel 132, broadcasts from the
 LAN: one reset through the debugfs file and two through the trap
 (txcpl_stall_reset=1, txcpl_hold_test=2). Each time the firmware came
 back and the AP started again by itself; no abort or panic, the uptime
@@ -30,7 +30,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
 ---
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
-@@ -2777,6 +2777,21 @@ static int brcmf_pcie_reset(struct devic
+@@ -2778,6 +2778,21 @@ static int brcmf_pcie_reset(struct devic
  	struct brcmf_fw_request *fwreq;
  	int err;
  

@@ -8,9 +8,9 @@ the vendors' own downloads (`ax6000/FIRMWARE.md`).
 This file says how to build and flash an image. The documentation will follow later; it will be based on the drivers
 as they are merged into mainline Linux.
 
-The driver for the Runner (the BCM4908's packet accelerator, RDP) is not in this version, so routing, NAT and Wi-Fi
-traffic go through the CPU. It is on a branch of its own, `runner-experimental`: on a router in daily use the Runner
-still stops now and then and has to be restarted by the driver, and the cause is not known.
+**This branch is experimental:** it adds the driver for the Runner, the BCM4908's packet accelerator. It is off until
+you put the Runner's microcode on the router. What works, what does not and how to build it:
+`package/kernel/bcm4908-rdp/README.md`. For a router you depend on, use the `main` branch.
 
 The port was made for use in Denmark and tested there, so the Wi-Fi country is DK unless you change it ("Wi-Fi
 country" below).
@@ -109,8 +109,8 @@ The Archer AX11000 v1 has the same three (`...-tplink_archer-ax11000-v1...`). To
 keeping the settings (`sysupgrade -n`): each variant's network setup is made at the first boot with a fresh
 configuration.
 
-There is no switch between them in software: with the driver of the Runner (branch `runner-experimental`) the 2.5G WAN
-and LAN 5-8 work at the same time, so there is nothing to choose.
+There is no switch between them in software: with the Runner's microcode on the router the 2.5G WAN and LAN 5-8 work at
+the same time, on the first image, so there is nothing to choose.
 
 ## Flashing
 

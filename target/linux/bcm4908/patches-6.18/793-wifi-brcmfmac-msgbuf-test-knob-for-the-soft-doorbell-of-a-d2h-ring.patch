@@ -1,0 +1,121 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: msgbuf: test knob for the soft doorbell of a D2H ring
+
+For the Wi-Fi work on the Runner: a radio has to reach the Runner's registers
+over PCIe, and whether its firmware writes a doorbell there at all can be seen
+with a word of the Runner's memory. debugfs soft_doorbell takes
+"<ring> <address> <value>", "restore" puts back what the driver configured.
+The rings keep being polled, so Wi-Fi goes on with the doorbell elsewhere.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -8,6 +8,7 @@
+  * For certain dcmd codes, the dongle interprets string data from the host.
+  ******************************************************************************/
+ 
++#include <linux/debugfs.h>
+ #include <linux/types.h>
+ #include <linux/module.h>
+ #include <linux/netdevice.h>
+@@ -325,6 +326,8 @@ struct brcmf_msgbuf {
+ 	/* BCA/HWA: throwaway coherent target for the D2H soft doorbell (task #53). */
+ 	void *hwa_db_buf;
+ 	dma_addr_t hwa_db_handle;
++	u64 soft_db_addr;
++	u32 soft_db_value;
+ 	int ioctl_resp_status;
+ 	u32 ioctl_resp_ret_len;
+ 	u32 ioctl_resp_pktid;
+@@ -742,6 +745,9 @@ void brcmf_msgbuf_config_soft_doorbell(s
+ 	if (!msgbuf->bca_ipc)
+ 		return;
+ 
++	msgbuf->soft_db_addr = db_addr;
++	msgbuf->soft_db_value = db_value;
++
+ 	if (to_buf && !msgbuf->hwa_db_buf) {
+ 		msgbuf->hwa_db_buf = dma_alloc_coherent(drvr->bus_if->dev,
+ 			BRCMF_HWA_DB_BUFSZ, &msgbuf->hwa_db_handle, GFP_KERNEL);
+@@ -2532,9 +2538,80 @@ static int brcmf_msgbuf_stats_read(struc
+ }
+ #endif
+ 
++/* Test knob: "<ring> <address> <value>" points the soft doorbell of one D2H
++ * ring somewhere else (numbers in hex but for the ring), "restore" puts back
++ * what the driver configured. With the doorbell away the rings are polled.
++ */
++static ssize_t brcmf_msgbuf_soft_doorbell_write(struct file *file,
++						const char __user *ubuf,
++						size_t count, loff_t *ppos)
++{
++	struct brcmf_pub *drvr = file->private_data;
++	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
++	struct brcmf_commonring *commonring;
++	struct msgbuf_ring_config_req *req;
++	unsigned long long addr;
++	unsigned int ring, value;
++	char buf[64];
++	void *ret_ptr;
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	if (!strncmp(buf, "restore", 7)) {
++		brcmf_msgbuf_config_soft_doorbell(drvr, msgbuf->soft_db_addr,
++						  msgbuf->soft_db_value);
++		return count;
++	}
++	if (sscanf(buf, "%u %llx %x", &ring, &addr, &value) != 3)
++		return -EINVAL;
++	if (ring != BRCMF_D2H_MSGRING_CONTROL_COMPLETE &&
++	    ring != BRCMF_D2H_MSGRING_TX_COMPLETE &&
++	    ring != BRCMF_D2H_MSGRING_RX_COMPLETE)
++		return -EINVAL;
++
++	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
++	brcmf_commonring_lock(commonring);
++	ret_ptr = brcmf_commonring_reserve_for_write(commonring);
++	if (!ret_ptr) {
++		brcmf_commonring_unlock(commonring);
++		return -EBUSY;
++	}
++	req = (struct msgbuf_ring_config_req *)ret_ptr;
++	memset(req, 0, sizeof(*req));
++	req->msg.msgtype = MSGBUF_TYPE_D2H_RING_CONFIG;
++	req->msg.ifidx = 0;
++	req->msg.request_id = cpu_to_le32(BRCMF_IOCTL_REQ_PKTID);
++	req->subtype = cpu_to_le16(MSGBUF_D2H_RING_CFG_SOFT_DOORBELL);
++	req->ring_id = cpu_to_le16(ring);
++	req->db_value = cpu_to_le32(value);
++	req->db_haddr.low_addr = cpu_to_le32(lower_32_bits(addr));
++	req->db_haddr.high_addr = cpu_to_le32(upper_32_bits(addr));
++	req->db_items = cpu_to_le16(1);
++	req->db_msecs = cpu_to_le16(0);
++	brcmf_commonring_write_complete(commonring);
++	brcmf_commonring_unlock(commonring);
++	wiphy_info(drvr->wiphy, "soft doorbell of ring %u -> 0x%llx, value 0x%08x\n",
++		   ring, addr, value);
++	return count;
++}
++
++static const struct file_operations brcmf_msgbuf_soft_doorbell_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.write = brcmf_msgbuf_soft_doorbell_write,
++	.llseek = noop_llseek,
++};
++
+ static void brcmf_msgbuf_debugfs_create(struct brcmf_pub *drvr)
+ {
+ 	brcmf_debugfs_add_entry(drvr, "msgbuf_stats", brcmf_msgbuf_stats_read);
++	debugfs_create_file("soft_doorbell", 0200,
++			    brcmf_debugfs_get_devdir(drvr), drvr,
++			    &brcmf_msgbuf_soft_doorbell_fops);
+ }
+ 
+ int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr)

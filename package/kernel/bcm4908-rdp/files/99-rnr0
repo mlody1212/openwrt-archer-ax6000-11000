@@ -1,0 +1,24 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# The Runner's interface, rnr0 to sockets 5-8 or wan to the WAN socket: the receive work off the core
+# with the IRQ, and for rnr0 the board's address (LAN = base, WAN = base + 1, Wi-Fi below base, so
+# base + 2 is free).
+
+[ "$ACTION" = add ] || exit 0
+case "$INTERFACE" in
+rnr0)
+	. /lib/functions/system.sh
+	. /lib/ax6000/tp-data.sh
+	base=$(macaddr_canonicalize "$(tp_data_get mac)")
+	[ -n "$base" ] && ip link set dev rnr0 address "$(macaddr_add "$base" 2)"
+	;;
+wan)
+	# its address comes from the network config, as on the switch's port
+	[ -e /proc/device-tree/runner@82200000/phy-handle ] || exit 0
+	;;
+*)
+	exit 0
+	;;
+esac
+echo 6 > "/sys/class/net/$INTERFACE/queues/rx-0/rps_cpus"

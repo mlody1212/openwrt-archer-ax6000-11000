@@ -1,0 +1,103 @@
+#!/bin/sh /etc/rc.common
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# The settings of the Runner (UCI bcm4908-rdp): what the module loads with at the next start, and what changes now.
+START=11
+USE_PROCD=1
+
+MODULES=/etc/modules.d/50-bcm4908-rdp
+P=/sys/module/bcm4908_rdp/parameters
+# the WAN socket on the Runner: the module took it over from the switch (wan=1) once its microcode was up,
+# or the device tree has it there (optional patch 792); the module is the WAN's driver as well then
+WAN_ON_RUNNER=/proc/device-tree/runner@82200000/phy-handle
+# the SQM queues the hardware forwarding is off for, for the page of the Runner
+SQM_STATE=/var/run/bcm4908-rdp.sqm
+
+# the forwarding in hardware is the firewall's flow table offload: on with the Runner, off without it
+offload() {
+	local hw=$1
+
+	[ "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" = "$hw" ] && return 0
+	[ "$hw" = 1 ] && uci -q set firewall.@defaults[0].flow_offloading=1
+	uci -q set firewall.@defaults[0].flow_offloading_hw="$hw"
+	uci -q commit firewall
+	/etc/init.d/firewall reload >/dev/null 2>&1
+}
+
+# SQM queues (cake) on what the Runner forwards between. Cake must see the frames, and those of a connection in
+# hardware never reach it. Connections go into hardware between the WAN and the LAN sockets (lan=1: the sockets,
+# the bridge they are in) and, with Wi-Fi through the Runner, from the WAN to the radios.
+sqm_bypassed() {
+	local lan=$1 wifi=$2 wandev q dev s out=
+
+	wandev=$(uci -q get network.wan.device)
+	for q in $(uci -q show sqm | sed -n 's/^sqm\.\([^.=]*\)=queue$/\1/p'); do
+		[ "$(uci -q get sqm."$q".enabled)" = 1 ] || continue
+		dev=$(uci -q get sqm."$q".interface)
+		[ -n "$dev" ] || continue
+		s=/sys/class/net/$dev
+		if { { [ "$dev" = wan ] || [ "$dev" = "$wandev" ]; } && { [ "$lan" != 0 ] || [ "$wifi" != 0 ]; }; } ||
+		   { [ "$lan" != 0 ] && { [ -d "$s/bridge" ] || cat "$s/phys_switch_id" >/dev/null 2>&1; }; } ||
+		   { [ "$wifi" != 0 ] && [ -e "$s/phy80211" ]; }; then
+			out="${out:+$out }$dev"
+		fi
+	done
+	[ -n "$out" ] && echo "$out"
+}
+
+apply() {
+	local enabled lan wifi pct up sqm line
+
+	config_load bcm4908-rdp
+	config_get enabled main enabled 1
+	config_get lan main lan 1
+	config_get wifi main wifi 0
+	config_get pct main wifi_mixed_tos_pct 5
+	config_get up main upload_kbps 0
+	# a value the module refuses keeps it out at the next start, and the WAN with it
+	case "$up" in ''|*[!0-9]*) up=0 ;; esac
+	[ "${#up}" -le 7 ] && [ "$up" -le 2097000 ] || up=0
+	# off must not take the WAN away: the module stays, only the forwarding leaves the hardware
+	if [ -e "$WAN_ON_RUNNER" ]; then
+		sqm=$(sqm_bypassed "$lan" "$wifi")
+		if [ "$enabled" = 1 ] && [ -n "$sqm" ]; then
+			[ "$(cat "$SQM_STATE" 2>/dev/null)" = "$sqm" ] ||
+				logger -t bcm4908-rdp "SQM on $sqm: the connections stay with the CPU, where cake sees them"
+			echo "$sqm" > "$SQM_STATE"
+			offload 0
+		else
+			rm -f "$SQM_STATE"
+			offload "$enabled"
+		fi
+		enabled=1
+	else
+		# the WAN on the switch (no microcode yet, or it did not come up): nothing to offload to,
+		# and a flow table with hardware offload on interfaces without it would stop the firewall
+		offload 0
+	fi
+	if [ "$enabled" = 1 ]; then
+		line="bcm4908-rdp start=1 rx=1 watchdog=1 lan=$lan wan=1 wifi=$wifi wifi_mixed_tos_pct=$pct upload_kbps=$up"
+		[ "$(cat "$MODULES" 2>/dev/null)" = "$line" ] || echo "$line" > "$MODULES"
+	else
+		rm -f "$MODULES"
+	fi
+	# with the module loaded: Wi-Fi, its threshold and the upload limit now, the rest at the next start
+	[ -w "$P/wifi" ] && echo "$wifi" > "$P/wifi"
+	[ -w "$P/wifi_mixed_tos_pct" ] && echo "$pct" > "$P/wifi_mixed_tos_pct"
+	if [ -w "$P/upload_kbps" ] && [ "$(cat "$P/upload_kbps" 2>/dev/null)" != "$up" ]; then
+		echo "$up" > "$P/upload_kbps" || logger -t bcm4908-rdp "upload limit $up kbit/s not taken"
+	fi
+	return 0
+}
+
+start_service() {
+	apply
+}
+
+reload_service() {
+	apply
+}
+
+service_triggers() {
+	procd_add_reload_trigger bcm4908-rdp sqm
+}

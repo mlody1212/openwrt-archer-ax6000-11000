@@ -1,0 +1,14 @@
+{
+	"admin/network/runner": {
+		"title": "Runner",
+		"order": 65,
+		"action": {
+			"type": "view",
+			"path": "runner"
+		},
+		"depends": {
+			"acl": [ "luci-app-runner" ],
+			"uci": { "bcm4908-rdp": true }
+		}
+	}
+}

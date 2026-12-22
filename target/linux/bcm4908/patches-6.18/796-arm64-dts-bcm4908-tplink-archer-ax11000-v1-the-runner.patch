@@ -1,0 +1,30 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] arm64: dts: bcm4908: Archer AX11000 v1: the Runner
+
+The same Runner node and reserved memory as on the Archer AX6000 v1
+(bcm4908-runner.dtsi of patch 790). The two boards share the SoC and the
+layout of SF2 port 7, the BCM54991E WAN PHY through the SerDes, so
+bcm4908-rdp takes the WAN off the switch the same way once its microcode
+is up, and leaves it there without one. Tested only briefly on an AX11000.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-tplink-archer-ax11000-v1.dts
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-tplink-archer-ax11000-v1.dts
+@@ -21,6 +21,7 @@
+ #include <dt-bindings/leds/common.h>
+ 
+ #include "bcm4908.dtsi"
++#include "bcm4908-runner.dtsi"
+ 
+ / {
+ 	compatible = "tplink,archer-ax11000-v1", "brcm,bcm4908", "brcm,bcmbca";
+@@ -490,3 +491,8 @@
+ 		brcm,start-at-boot;
+ 	};
+ };
++
++/* the Runner for bcm4908-rdp, which takes the WAN off SF2 port 7 once its microcode is up */
++&runner {
++	status = "okay";
++};

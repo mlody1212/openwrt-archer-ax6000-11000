@@ -1,0 +1,113 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sat, 17 Oct 2026 12:30:00 +0200
+Subject: [PATCH] pmdomain: bcm-pmb: FPM power domain on BCM4908
+
+The Runner (the packet processor) of the BCM4908 keeps its packet buffers
+in the FPM, a block in a power domain of its own that is off under Linux:
+any access to it ends in an external abort. Give it a domain, so a driver
+for the Runner can have it powered through the device tree.
+
+With the PMC firmware running (BPCM access through the PMC's mailbox), the
+BCA SDK powers the FPM with the PMC's PowerDevOnOff command
+(pmc_fpm_power_up() -> PowerOnDevice(), command 22 on the BCM4908) and
+leaves the sequence to the PMC. Do the same; without the mailbox, or should
+the PMC refuse, power it zone by zone as any other device. Either way,
+return only once zone 0 reports that it is on.
+
+Domains start off and nothing uses the FPM's yet, so nothing changes until
+a device tree points a device at it.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/pmdomain/bcm/bcm-pmb.c
++++ b/drivers/pmdomain/bcm/bcm-pmb.c
+@@ -82,6 +82,7 @@
+ #define PMC_CMD_READ_BPCM_REG				11
+ #define PMC_CMD_WRITE_BPCM_REG				13
+ #define PMC_CMD_GET_PVT					21
++#define PMC_CMD_POWER_DEV_ON_OFF			22
+ #define PMC_CMD_REVISION				28
+ 
+ /* a reply takes 2-5 ms (the PMC answers between the steps of its AVS loop);
+@@ -364,6 +365,46 @@
+ 	return err;
+ }
+ 
++/*
++ * The FPM (free packet manager) of the BCM4908 Runner. With the PMC firmware
++ * running, the BCA SDK powers it with the PMC's PowerDevOnOff command
++ * (pmc_fpm_power_up() -> PowerOnDevice()) and leaves the sequence to the PMC;
++ * without the mailbox, or should the PMC refuse, zone by zone as any device.
++ * Either way, return only once zone 0 says it is on: the first access to a block
++ * that is still off ends in a bus error.
++ */
++static int bcm_pmb_power_on_fpm(struct bcm_pmb *pmb, int bus, u8 device)
++{
++	u32 val = 0;
++	int polls;
++
++	if (pmb->dqm &&
++	    !bcm_pmb_dqm_cmd(pmb, PMC_CMD_POWER_DEV_ON_OFF,
++			     bcm_pmb_dqm_dev(bus, device), 1, 0, NULL, NULL)) {
++		for (polls = 0; polls < 20; polls++) {
++			if (!bcm_pmb_bpcm_read(pmb, bus, device,
++					       BPCM_ZONE0 + BPCM_ZONE_CONTROL, &val) &&
++			    (val & BPCM_ZONE_CONTROL_PWR_ON_STATE))
++				return 0;
++			usleep_range(500, 1000);
++		}
++		dev_warn(pmb->dev, "FPM not on after PowerDevOnOff (0x%08x), powering it zone by zone\n",
++			 val);
++	}
++
++	return bcm_pmb_power_on_device(pmb, bus, device);
++}
++
++static int bcm_pmb_power_off_fpm(struct bcm_pmb *pmb, int bus, u8 device)
++{
++	if (pmb->dqm &&
++	    !bcm_pmb_dqm_cmd(pmb, PMC_CMD_POWER_DEV_ON_OFF,
++			     bcm_pmb_dqm_dev(bus, device), 0, 0, NULL, NULL))
++		return 0;
++
++	return bcm_pmb_power_off_device(pmb, bus, device);
++}
++
+ static int bcm_pmb_power_on_sata(struct bcm_pmb *pmb, int bus, u8 device)
+ {
+ 	int err;
+@@ -401,6 +442,8 @@
+ 		return bcm_pmb_power_on_device(pmb, data->bus, data->device);
+ 	case BCM_PMB_SATA:
+ 		return bcm_pmb_power_on_sata(pmb, data->bus, data->device);
++	case BCM_PMB_FPM:
++		return bcm_pmb_power_on_fpm(pmb, data->bus, data->device);
+ 	default:
+ 		dev_err(pmb->dev, "unsupported device id: %d\n", data->id);
+ 		return -EINVAL;
+@@ -420,6 +463,8 @@
+ 		return bcm_pmb_power_off_zone(pmb, data->bus, data->device, 0);
+ 	case BCM_PMB_HOST_USB:
+ 		return bcm_pmb_power_off_device(pmb, data->bus, data->device);
++	case BCM_PMB_FPM:
++		return bcm_pmb_power_off_fpm(pmb, data->bus, data->device);
+ 	default:
+ 		dev_err(pmb->dev, "unsupported device id: %d\n", data->id);
+ 		return -EINVAL;
+@@ -513,6 +558,7 @@
+ 	{ .name = "pcie0", .id = BCM_PMB_PCIE0, .bus = 1, .device = 14, },
+ 	{ .name = "pcie1", .id = BCM_PMB_PCIE1, .bus = 1, .device = 15, },
+ 	{ .name = "usb", .id = BCM_PMB_HOST_USB, .bus = 1, .device = 17, },
++	{ .name = "fpm", .id = BCM_PMB_FPM, .bus = 0, .device = 4, },
+ 	{ },
+ };
+ 
+--- a/include/dt-bindings/soc/bcm-pmb.h
++++ b/include/dt-bindings/soc/bcm-pmb.h
+@@ -8,5 +8,6 @@
+ #define BCM_PMB_PCIE2				0x03
+ #define BCM_PMB_HOST_USB			0x04
+ #define BCM_PMB_SATA				0x05
++#define BCM_PMB_FPM				0x06
+ 
+ #endif

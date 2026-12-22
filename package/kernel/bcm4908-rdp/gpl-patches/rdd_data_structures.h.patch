@@ -1,0 +1,11 @@
+--- a/rdd_data_structures.h
++++ b/rdd_data_structures.h
+@@ -325,7 +325,7 @@
+ 
+ 
+ #if defined(WL4908)
+-#define RDD_FLOW_ENTRIES_SIZE 16512
++#define RDD_FLOW_ENTRIES_SIZE 32768
+ #define RDD_FLOW_ENTRY_VALID 0x80000000
+ #define RDD_RESERVED_CONTEXT_ENTRIES 128
+ #define RDD_CONTEXT_TABLE_SIZE RDD_FLOW_ENTRIES_SIZE

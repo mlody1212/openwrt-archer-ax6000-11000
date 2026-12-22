@@ -1,0 +1,833 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: the TX completions of a BCA radio through the Runner
+
+For forwarding to Wi-Fi by the packet processor of the BCM4908. A radio has one
+ring of TX completions, and when the Runner posts frames it has to read that
+ring itself, so the frames of the host come back through it too.
+
+The frames of the host stay on their own flowrings as they are. A client gets
+one more flowring, TID 3, that only the Runner writes to, created when the first
+forwarded connection asks for it.
+
+Request ids of a BCA radio always have the form DHD gives them for the Runner,
+so that the ring can change hands with frames in flight: brcmf_rnr_start() and
+brcmf_rnr_wake() hand it over, brcmf_rnr_stop() takes it back from where the
+Runner stopped. Nothing else changes until a driver of the Runner calls them.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -9,6 +9,7 @@
+  ******************************************************************************/
+ 
+ #include <linux/debugfs.h>
++#include <linux/brcmf_rnr.h>
+ #include <linux/types.h>
+ #include <linux/module.h>
+ #include <linux/netdevice.h>
+@@ -328,6 +329,14 @@ struct brcmf_msgbuf {
+ 	dma_addr_t hwa_db_handle;
+ 	u64 soft_db_addr;
+ 	u32 soft_db_value;
++	/* the packet processor of the SoC: rnr_tx while the TX completions go through it */
++	const struct brcmf_rnr_ops *rnr_ops;
++	void *rnr_priv;
++	DECLARE_BITMAP(rnr_rings, 512);
++	bool rnr_tx;
++	u8 rnr_switch;
++	u16 rnr_rd;
++	struct completion rnr_switched;
+ 	int ioctl_resp_status;
+ 	u32 ioctl_resp_ret_len;
+ 	u32 ioctl_resp_pktid;
+@@ -872,6 +881,7 @@ brcmf_msgbuf_remove_flowring(struct brcm
+ 				  msgbuf->flowring_dma_handle[flowid]);
+ 	}
+ 
++	clear_bit(flowid, msgbuf->rnr_rings);
+ 	brcmf_flowring_delete(msgbuf->flow, flowid);
+ }
+ 
+@@ -965,6 +975,13 @@ brcmf_msgbuf_flowring_create_worker(stru
+ 				BRCMF_H2D_TXFLOWRING_MAX_ITEM,
+ 				brcmf_msgbuf_txflow_itemsize(msgbuf), dma_buf);
+ 
++	if (msgbuf->rnr_ops)
++		msgbuf->rnr_ops->ring_state(msgbuf->rnr_priv,
++					    flowid + BRCMF_H2D_MSGRING_FLOWRING_IDSTART,
++					    msgbuf->flowring_dma_handle[flowid],
++					    BRCMF_H2D_TXFLOWRING_MAX_ITEM, work->ifidx,
++					    test_bit(flowid, msgbuf->rnr_rings), true);
++
+ 	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
+ 	brcmf_commonring_lock(commonring);
+ 	ret_ptr = brcmf_commonring_reserve_for_write(commonring);
+@@ -1094,6 +1111,16 @@ static inline u8 brcmf_msgbuf_cwi_tid(st
+  * put everything on BE. That costs WMM prioritisation - which was not working
+  * anyway, it was silently dropping the prioritised traffic.
+  */
++/* The Runner reads the two low bits of a request id as the kind of the buffer, 0 for a frame of the host */
++#define BRCMF_RNR_PKTID_SHIFT	4
++#define BRCMF_RNR_PKTID_KIND	0x3
++#define BRCMF_RNR_PKTID_MASK	0x00ffffff
++#define BRCMF_RNR_TO_RUNNER	1
++#define BRCMF_RNR_TO_HOST	2
++#define BRCMF_RNR_TX_BUDGET	256
++/* The flowring of the Runner: priority 6 is FIFO 3, which goes as TID 3 in the create request, BE like the host's */
++#define BRCMF_RNR_PRIO		6
++
+ static inline u8 brcmf_msgbuf_txprio(struct brcmf_msgbuf *msgbuf,
+ 				     struct sk_buff *skb)
+ {
+@@ -1274,7 +1301,7 @@ static void brcmf_msgbuf_txflow(struct b
+ 			 * payload, behind the DHDHDR subframe header built above.
+ 			 * flags=FRAME_802_3; prio+ifid are separate CWI fields. */
+ 			struct brcmf_cwi_txpost p = {
+-				.pktid		= pktid + 1,
++				.pktid		= (pktid + 1) << BRCMF_RNR_PKTID_SHIFT,
+ 				.ifid		= brcmf_flowring_ifidx_get(flow, flowid),
+ 				.prio		= brcmf_msgbuf_cwi_tid(msgbuf, skb->priority &
+ 								       0x07),
+@@ -1453,36 +1480,15 @@ brcmf_msgbuf_process_ioctl_complete(stru
+ 
+ 
+ static void
+-brcmf_msgbuf_process_txstatus(struct brcmf_msgbuf *msgbuf, void *buf)
++brcmf_msgbuf_txstatus_done(struct brcmf_msgbuf *msgbuf, u32 idx, u16 flowid,
++			   u8 ifidx)
+ {
+ 	struct brcmf_commonring *commonring;
+-	struct msgbuf_tx_status *tx_status;
+-	u32 idx;
+ 	struct sk_buff *skb;
+-	u16 flowid;
+-	u8 ifidx;
+ 	bool late = false;
+ 
+ 	msgbuf->tx_completed++;
+ 
+-	if (msgbuf->bca_ipc) {
+-		/* CWI TxComplete (8B): pktid(word0), flow_ring_id|if_id(word1).
+-		 * Stock DHD reads only pktid; brcmfmac also needs flowid+ifidx,
+-		 * which the CWI word1 carries. */
+-		struct brcmf_cwi_txcpl cpl;
+-
+-		brcmf_cwi_txcpl_read(buf, &cpl);
+-		idx = cpl.pktid - 1;
+-		flowid = cpl.flow_ring_id;
+-		ifidx = cpl.if_id;
+-	} else {
+-		tx_status = (struct msgbuf_tx_status *)buf;
+-		idx = le32_to_cpu(tx_status->msg.request_id) - 1;
+-		flowid = le16_to_cpu(tx_status->compl_hdr.flow_ring_id);
+-		ifidx = tx_status->msg.ifidx;
+-	}
+-	flowid -= BRCMF_H2D_MSGRING_FLOWRING_IDSTART;
+-
+ 	/* A frame the host has given up on and released (brcmf_msgbuf_tx_reclaim)
+ 	 * may still be completed: the slot is then free, or held by another
+ 	 * flowring's frame, which must not be completed in its place.
+@@ -1542,6 +1548,64 @@ brcmf_msgbuf_process_txstatus(struct brc
+ 			 skb, true);
+ }
+ 
++static void
++brcmf_msgbuf_process_txstatus(struct brcmf_msgbuf *msgbuf, void *buf)
++{
++	struct msgbuf_tx_status *tx_status;
++	u32 idx;
++	u16 flowid;
++	u8 ifidx;
++
++	if (msgbuf->bca_ipc) {
++		/* CWI TxComplete (8B): pktid(word0), flow_ring_id|if_id(word1).
++		 * Stock DHD reads only pktid; brcmfmac also needs flowid+ifidx,
++		 * which the CWI word1 carries. */
++		struct brcmf_cwi_txcpl cpl;
++
++		brcmf_cwi_txcpl_read(buf, &cpl);
++		/* a frame the Runner posted, in its own buffer: after it stopped, nothing to do */
++		if (cpl.pktid & BRCMF_RNR_PKTID_KIND)
++			return;
++		idx = (cpl.pktid >> BRCMF_RNR_PKTID_SHIFT) - 1;
++		flowid = cpl.flow_ring_id;
++		ifidx = cpl.if_id;
++	} else {
++		tx_status = (struct msgbuf_tx_status *)buf;
++		idx = le32_to_cpu(tx_status->msg.request_id) - 1;
++		flowid = le16_to_cpu(tx_status->compl_hdr.flow_ring_id);
++		ifidx = tx_status->msg.ifidx;
++	}
++	flowid -= BRCMF_H2D_MSGRING_FLOWRING_IDSTART;
++
++	brcmf_msgbuf_txstatus_done(msgbuf, idx, flowid, ifidx);
++}
++
++/*
++ * What the Runner passed on: only frames of the host, the ones it posted it has dealt with. The id comes as the
++ * firmware wrote it, the flowring not at all: the id says which one.
++ */
++static u32 brcmf_msgbuf_rnr_tx_complete(struct brcmf_msgbuf *msgbuf)
++{
++	u32 request_id, idx, done = 0;
++	u16 flowid;
++	u8 ifidx;
++
++	while (done < BRCMF_RNR_TX_BUDGET &&
++	       msgbuf->rnr_ops->tx_complete(msgbuf->rnr_priv, &request_id)) {
++		done++;
++		idx = ((request_id & BRCMF_RNR_PKTID_MASK) >> BRCMF_RNR_PKTID_SHIFT) - 1;
++		if (idx >= msgbuf->tx_pktids->array_size) {
++			bphy_err(msgbuf->drvr, "bad id from the Runner: 0x%08x\n", request_id);
++			continue;
++		}
++		flowid = msgbuf->tx_pktids->array[idx].flowid;
++		ifidx = flowid < msgbuf->max_flowrings && msgbuf->flow->rings[flowid] ?
++			brcmf_flowring_ifidx_get(msgbuf->flow, flowid) : 0;
++		brcmf_msgbuf_txstatus_done(msgbuf, idx, flowid, ifidx);
++	}
++	return done;
++}
++
+ /* Release the frames of deleted flowrings the firmware has not completed
+  * within brcmf_tx_orphan_ms of posting. Runs where TX completions are
+  * processed (rx_trigger), so a completion never races with it; the slot is
+@@ -2103,6 +2167,11 @@ brcmf_msgbuf_process_flow_ring_create_re
+ 		 * complete its banner exchange; recovery needed the UART). */
+ 		dev_err_ratelimited(drvr->bus_if->dev,
+ 				    "Flowring creation failed, code %d\n", status);
++		/* never open at the radio, nothing of the Runner went there */
++		if (msgbuf->rnr_ops)
++			msgbuf->rnr_ops->ring_state(msgbuf->rnr_priv,
++						    flowid + BRCMF_H2D_MSGRING_FLOWRING_IDSTART,
++						    0, 0, 0, false, false);
+ 		brcmf_msgbuf_remove_flowring(msgbuf, flowid);
+ 		return;
+ 	}
+@@ -2277,6 +2346,26 @@ again:
+ }
+ 
+ 
++/* Whoever reads the ring of completions changes here, where it is read */
++static void brcmf_msgbuf_rnr_switch(struct brcmf_msgbuf *msgbuf)
++{
++	struct brcmf_commonring *ring = msgbuf->commonrings[BRCMF_D2H_MSGRING_TX_COMPLETE];
++
++	if (READ_ONCE(msgbuf->rnr_switch) == BRCMF_RNR_TO_RUNNER) {
++		brcmf_msgbuf_process_rx(msgbuf, ring, BRCMF_D2H_MSGRING_TX_COMPLETE);
++		msgbuf->rnr_rd = ring->r_ptr;
++		msgbuf->rnr_tx = true;
++	} else {
++		/* what it passed on before stopping, then the ring from where it stopped */
++		while (brcmf_msgbuf_rnr_tx_complete(msgbuf))
++			;
++		ring->r_ptr = msgbuf->rnr_rd;
++		msgbuf->rnr_tx = false;
++	}
++	WRITE_ONCE(msgbuf->rnr_switch, 0);
++	complete(&msgbuf->rnr_switched);
++}
++
+ int brcmf_proto_msgbuf_rx_trigger(struct device *dev)
+ {
+ 	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
+@@ -2306,8 +2395,14 @@ int brcmf_proto_msgbuf_rx_trigger(struct
+ 
+ 	buf = msgbuf->commonrings[BRCMF_D2H_MSGRING_RX_COMPLETE];
+ 	done += brcmf_msgbuf_process_rx(msgbuf, buf, BRCMF_D2H_MSGRING_RX_COMPLETE);
+-	buf = msgbuf->commonrings[BRCMF_D2H_MSGRING_TX_COMPLETE];
+-	done += brcmf_msgbuf_process_rx(msgbuf, buf, BRCMF_D2H_MSGRING_TX_COMPLETE);
++	if (READ_ONCE(msgbuf->rnr_switch))
++		brcmf_msgbuf_rnr_switch(msgbuf);
++	if (msgbuf->rnr_tx) {
++		done += brcmf_msgbuf_rnr_tx_complete(msgbuf);
++	} else {
++		buf = msgbuf->commonrings[BRCMF_D2H_MSGRING_TX_COMPLETE];
++		done += brcmf_msgbuf_process_rx(msgbuf, buf, BRCMF_D2H_MSGRING_TX_COMPLETE);
++	}
+ 	buf = msgbuf->commonrings[BRCMF_D2H_MSGRING_CONTROL_COMPLETE];
+ 	done += brcmf_msgbuf_process_rx(msgbuf, buf,
+ 					BRCMF_D2H_MSGRING_CONTROL_COMPLETE);
+@@ -2356,6 +2451,14 @@ void brcmf_msgbuf_delete_flowring(struct
+ 	flow->rings[flowid]->status = RING_CLOSING;
+ 	brcmf_commonring_unlock(commonring_del);
+ 
++	if (msgbuf->rnr_ops)
++		msgbuf->rnr_ops->ring_state(msgbuf->rnr_priv,
++					    flowid + BRCMF_H2D_MSGRING_FLOWRING_IDSTART,
++					    msgbuf->flowring_dma_handle[flowid],
++					    BRCMF_H2D_TXFLOWRING_MAX_ITEM,
++					    brcmf_flowring_ifidx_get(flow, flowid),
++					    test_bit(flowid, msgbuf->rnr_rings), false);
++
+ 	/* wait for commonring txflow finished */
+ 	while (retry && atomic_read(&commonring_del->outstanding_tx)) {
+ 		usleep_range(5000, 10000);
+@@ -2538,6 +2641,204 @@ static int brcmf_msgbuf_stats_read(struc
+ }
+ #endif
+ 
++static int brcmf_msgbuf_soft_doorbell_one(struct brcmf_msgbuf *msgbuf, u16 ring,
++					  u64 addr, u32 value, u16 items)
++{
++	struct brcmf_commonring *commonring;
++	struct msgbuf_ring_config_req *req;
++	void *ret_ptr;
++
++	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
++	brcmf_commonring_lock(commonring);
++	ret_ptr = brcmf_commonring_reserve_for_write(commonring);
++	if (!ret_ptr) {
++		brcmf_commonring_unlock(commonring);
++		return -EBUSY;
++	}
++	req = (struct msgbuf_ring_config_req *)ret_ptr;
++	memset(req, 0, sizeof(*req));
++	req->msg.msgtype = MSGBUF_TYPE_D2H_RING_CONFIG;
++	req->msg.ifidx = 0;
++	req->msg.request_id = cpu_to_le32(BRCMF_IOCTL_REQ_PKTID);
++	req->subtype = cpu_to_le16(MSGBUF_D2H_RING_CFG_SOFT_DOORBELL);
++	req->ring_id = cpu_to_le16(ring);
++	req->db_value = cpu_to_le32(value);
++	req->db_haddr.low_addr = cpu_to_le32(lower_32_bits(addr));
++	req->db_haddr.high_addr = cpu_to_le32(upper_32_bits(addr));
++	req->db_items = cpu_to_le16(items);
++	req->db_msecs = cpu_to_le16(0);
++	brcmf_commonring_write_complete(commonring);
++	brcmf_commonring_unlock(commonring);
++	return 0;
++}
++
++static int brcmf_msgbuf_rnr_switch_to(struct brcmf_msgbuf *msgbuf, u8 to)
++{
++	reinit_completion(&msgbuf->rnr_switched);
++	WRITE_ONCE(msgbuf->rnr_switch, to);
++	if (wait_for_completion_timeout(&msgbuf->rnr_switched, HZ))
++		return 0;
++	WRITE_ONCE(msgbuf->rnr_switch, 0);
++	return -ETIMEDOUT;
++}
++
++/*
++ * The completions from here on are for the Runner, *rd being the first it has to read. Nothing rings it yet:
++ * brcmf_msgbuf_rnr_wake() does, when it is ready. Works with frames in flight: the request ids are always in its form.
++ */
++int brcmf_msgbuf_rnr_start(struct brcmf_pub *drvr, const struct brcmf_rnr_ops *ops,
++			   void *priv, u16 *rd)
++{
++	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
++	unsigned int i;
++	int err;
++
++	if (!msgbuf->bca_ipc)
++		return -ENODEV;
++	if (msgbuf->rnr_tx)
++		return -EBUSY;
++	msgbuf->rnr_priv = priv;
++	smp_wmb();
++	WRITE_ONCE(msgbuf->rnr_ops, ops);
++	for (i = 0; i < BRCMF_MAX_IFS; i++) {
++		struct brcmf_if *ifp = drvr->iflist[i];
++
++		if (ifp && ifp->ndev) {
++			ifp->ndev->hw_features |= NETIF_F_HW_TC;
++			ifp->ndev->features |= NETIF_F_HW_TC;
++		}
++	}
++	for (i = 0; i < msgbuf->max_flowrings; i++) {
++		if (!msgbuf->flow->rings[i] || msgbuf->flow->rings[i]->status != RING_OPEN)
++			continue;
++		ops->ring_state(priv, i + BRCMF_H2D_MSGRING_FLOWRING_IDSTART,
++				msgbuf->flowring_dma_handle[i], BRCMF_H2D_TXFLOWRING_MAX_ITEM,
++				brcmf_flowring_ifidx_get(msgbuf->flow, i),
++				test_bit(i, msgbuf->rnr_rings), true);
++	}
++	err = brcmf_msgbuf_rnr_switch_to(msgbuf, BRCMF_RNR_TO_RUNNER);
++	if (err)
++		return err;
++	*rd = msgbuf->rnr_rd;
++	return 0;
++}
++
++int brcmf_msgbuf_rnr_wake(struct brcmf_pub *drvr, u64 db_addr, u32 db_value)
++{
++	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
++	int err;
++
++	err = brcmf_msgbuf_soft_doorbell_one(msgbuf, BRCMF_D2H_MSGRING_TX_COMPLETE,
++					     db_addr, db_value, 1);
++	if (!err)
++		wiphy_info(drvr->wiphy, "TX completions through 0x%llx, value 0x%08x\n",
++			   db_addr, db_value);
++	return err;
++}
++
++/*
++ * Back to the host, from where the Runner stopped reading. The doorbell stays where it is: after the Runner's register
++ * the firmware refuses any other address, with status 3, so the caller closes the way to it first. The host goes on
++ * polling this ring, the other rings wake it.
++ */
++int brcmf_msgbuf_rnr_stop(struct brcmf_pub *drvr, u16 rd)
++{
++	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
++	int err;
++
++	if (!msgbuf->rnr_tx)
++		return 0;
++	msgbuf->rnr_rd = rd;
++	err = brcmf_msgbuf_rnr_switch_to(msgbuf, BRCMF_RNR_TO_HOST);
++	if (err)
++		return err;
++	wiphy_info(drvr->wiphy, "TX completions back with the host, from %u\n", rd);
++	return 0;
++}
++
++/* How far the radio has written the TX completions, while the Runner reads them */
++int brcmf_msgbuf_rnr_tx_written(struct brcmf_pub *drvr, u16 *wr)
++{
++	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
++	struct brcmf_commonring *ring = msgbuf->commonrings[BRCMF_D2H_MSGRING_TX_COMPLETE];
++
++	if (!msgbuf->rnr_tx)
++		return -ENODEV;
++	ring->cr_update_wptr(ring->cr_ctx);
++	*wr = ring->w_ptr;
++	return 0;
++}
++
++void brcmf_msgbuf_rnr_detach(struct brcmf_pub *drvr)
++{
++	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
++
++	WRITE_ONCE(msgbuf->rnr_ops, NULL);
++}
++
++bool brcmf_msgbuf_rnr_attached(struct brcmf_pub *drvr)
++{
++	struct brcmf_msgbuf *msgbuf;
++
++	if (drvr->bus_if->proto_type != BRCMF_PROTO_MSGBUF || !drvr->proto)
++		return false;
++	msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
++	return msgbuf && READ_ONCE(msgbuf->rnr_ops);
++}
++
++int brcmf_msgbuf_rnr_setup_tc(struct brcmf_pub *drvr, struct net_device *ndev,
++			      enum tc_setup_type type, void *data)
++{
++	struct brcmf_msgbuf *msgbuf;
++
++	if (!brcmf_msgbuf_rnr_attached(drvr))
++		return -EOPNOTSUPP;
++	msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
++	return msgbuf->rnr_ops->setup_tc(msgbuf->rnr_priv, ndev, type, data);
++}
++
++int brcmf_msgbuf_rnr_flow_ring(struct brcmf_pub *drvr, struct brcmf_if *ifp,
++			       const u8 *da, u16 *ring_id)
++{
++	struct brcmf_msgbuf *msgbuf;
++	struct brcmf_msgbuf_work_item *create;
++	unsigned long flags;
++	u8 mac[ETH_ALEN];
++	u32 flowid;
++
++	if (!brcmf_msgbuf_rnr_attached(drvr))
++		return -ENODEV;
++	msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
++	if (!msgbuf->rnr_tx)
++		return -ENODEV;
++	ether_addr_copy(mac, da);
++	flowid = brcmf_flowring_lookup(msgbuf->flow, mac, BRCMF_RNR_PRIO, ifp->ifidx);
++	if (flowid != BRCMF_FLOWRING_INVALID_ID) {
++		if (msgbuf->flow->rings[flowid]->status != RING_OPEN)
++			return -EAGAIN;
++		*ring_id = flowid + BRCMF_H2D_MSGRING_FLOWRING_IDSTART;
++		return 0;
++	}
++	create = kzalloc(sizeof(*create), GFP_ATOMIC);
++	if (!create)
++		return -ENOMEM;
++	flowid = brcmf_flowring_create(msgbuf->flow, mac, BRCMF_RNR_PRIO, ifp->ifidx);
++	if (flowid >= msgbuf->max_flowrings) {
++		kfree(create);
++		return -ENOSPC;
++	}
++	set_bit(flowid, msgbuf->rnr_rings);
++	create->flowid = flowid;
++	create->ifidx = ifp->ifidx;
++	ether_addr_copy(create->sa, ifp->mac_addr);
++	ether_addr_copy(create->da, mac);
++	spin_lock_irqsave(&msgbuf->flowring_work_lock, flags);
++	list_add_tail(&create->queue, &msgbuf->work_queue);
++	spin_unlock_irqrestore(&msgbuf->flowring_work_lock, flags);
++	schedule_work(&msgbuf->flowring_work);
++	return -EAGAIN;
++}
++
+ /* Test knob: "<ring> <address> <value>" points the soft doorbell of one D2H
+  * ring somewhere else (numbers in hex but for the ring), "restore" puts back
+  * what the driver configured. With the doorbell away the rings are polled.
+@@ -2548,12 +2849,9 @@ static ssize_t brcmf_msgbuf_soft_doorbel
+ {
+ 	struct brcmf_pub *drvr = file->private_data;
+ 	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
+-	struct brcmf_commonring *commonring;
+-	struct msgbuf_ring_config_req *req;
+ 	unsigned long long addr;
+ 	unsigned int ring, value;
+ 	char buf[64];
+-	void *ret_ptr;
+ 
+ 	if (count >= sizeof(buf))
+ 		return -EINVAL;
+@@ -2573,27 +2871,8 @@ static ssize_t brcmf_msgbuf_soft_doorbel
+ 	    ring != BRCMF_D2H_MSGRING_RX_COMPLETE)
+ 		return -EINVAL;
+ 
+-	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
+-	brcmf_commonring_lock(commonring);
+-	ret_ptr = brcmf_commonring_reserve_for_write(commonring);
+-	if (!ret_ptr) {
+-		brcmf_commonring_unlock(commonring);
++	if (brcmf_msgbuf_soft_doorbell_one(msgbuf, ring, addr, value, 1))
+ 		return -EBUSY;
+-	}
+-	req = (struct msgbuf_ring_config_req *)ret_ptr;
+-	memset(req, 0, sizeof(*req));
+-	req->msg.msgtype = MSGBUF_TYPE_D2H_RING_CONFIG;
+-	req->msg.ifidx = 0;
+-	req->msg.request_id = cpu_to_le32(BRCMF_IOCTL_REQ_PKTID);
+-	req->subtype = cpu_to_le16(MSGBUF_D2H_RING_CFG_SOFT_DOORBELL);
+-	req->ring_id = cpu_to_le16(ring);
+-	req->db_value = cpu_to_le32(value);
+-	req->db_haddr.low_addr = cpu_to_le32(lower_32_bits(addr));
+-	req->db_haddr.high_addr = cpu_to_le32(upper_32_bits(addr));
+-	req->db_items = cpu_to_le16(1);
+-	req->db_msecs = cpu_to_le16(0);
+-	brcmf_commonring_write_complete(commonring);
+-	brcmf_commonring_unlock(commonring);
+ 	wiphy_info(drvr->wiphy, "soft doorbell of ring %u -> 0x%llx, value 0x%08x\n",
+ 		   ring, addr, value);
+ 	return count;
+@@ -2741,6 +3020,7 @@ int brcmf_proto_msgbuf_attach(struct brc
+ 	brcmf_msgbuf_rxbuf_ioctlresp_post(msgbuf);
+ 
+ 	INIT_WORK(&msgbuf->flowring_work, brcmf_msgbuf_flowring_worker);
++	init_completion(&msgbuf->rnr_switched);
+ 	INIT_WORK(&msgbuf->bcmc_restart_work, brcmf_msgbuf_bcmc_restart_worker);
+ 	spin_lock_init(&msgbuf->flowring_work_lock);
+ 	INIT_LIST_HEAD(&msgbuf->work_queue);
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h
+@@ -34,9 +34,37 @@ void brcmf_msgbuf_config_soft_doorbell(s
+ void brcmf_msgbuf_hwa_rxpost_stop(struct brcmf_pub *drvr, bool reclaim);
+ void brcmf_msgbuf_hwa_rxpost_start(struct brcmf_pub *drvr);
+ void brcmf_msgbuf_delete_flowring(struct brcmf_pub *drvr, u16 flowid);
++struct brcmf_rnr_ops;
++struct brcmf_if;
++int brcmf_msgbuf_rnr_start(struct brcmf_pub *drvr, const struct brcmf_rnr_ops *ops,
++			   void *priv, u16 *rd);
++int brcmf_msgbuf_rnr_wake(struct brcmf_pub *drvr, u64 db_addr, u32 db_value);
++int brcmf_msgbuf_rnr_stop(struct brcmf_pub *drvr, u16 rd);
++int brcmf_msgbuf_rnr_tx_written(struct brcmf_pub *drvr, u16 *wr);
++void brcmf_msgbuf_rnr_detach(struct brcmf_pub *drvr);
++bool brcmf_msgbuf_rnr_attached(struct brcmf_pub *drvr);
++int brcmf_msgbuf_rnr_setup_tc(struct brcmf_pub *drvr, struct net_device *ndev,
++			      enum tc_setup_type type, void *data);
++int brcmf_msgbuf_rnr_flow_ring(struct brcmf_pub *drvr, struct brcmf_if *ifp,
++			       const u8 *da, u16 *ring_id);
+ int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr);
+ void brcmf_proto_msgbuf_detach(struct brcmf_pub *drvr);
+ #else
++static inline bool brcmf_msgbuf_rnr_attached(struct brcmf_pub *drvr)
++{
++	return false;
++}
++static inline int brcmf_msgbuf_rnr_setup_tc(struct brcmf_pub *drvr, struct net_device *ndev,
++					    enum tc_setup_type type, void *data)
++{
++	return -EOPNOTSUPP;
++}
++struct brcmf_if;
++static inline int brcmf_msgbuf_rnr_flow_ring(struct brcmf_pub *drvr, struct brcmf_if *ifp,
++					     const u8 *da, u16 *ring_id)
++{
++	return -ENODEV;
++}
+ static inline int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr)
+ {
+ 	return 0;
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -60,6 +60,7 @@
+ #include "chip.h"
+ #include "core.h"
+ #include "common.h"
++#include <linux/brcmf_rnr.h>
+ #include "fwil.h"		/* task #53: live "dump hwa" firmware introspection */
+ 
+ 
+@@ -3703,6 +3704,9 @@ static int brcmf_pcie_read_otp(struct br
+ #define BRCMF_PCIE_FW_CLM	2
+ #define BRCMF_PCIE_FW_TXCAP	3
+ 
++/* The radios by PCIe domain, for the packet processor of the SoC */
++static struct brcmf_pciedev_info *brcmf_pcie_rnr_dev[2];
++
+ static void brcmf_pcie_setup(struct device *dev, int ret,
+ 			     struct brcmf_fw_request *fwreq)
+ {
+@@ -3802,6 +3806,9 @@ static void brcmf_pcie_setup(struct devi
+ 	if (ret)
+ 		goto fail;
+ 
++	if (devinfo->bca_ipc && pci_domain_nr(devinfo->pdev->bus) < ARRAY_SIZE(brcmf_pcie_rnr_dev))
++		brcmf_pcie_rnr_dev[pci_domain_nr(devinfo->pdev->bus)] = devinfo;
++
+ 	brcmf_pcie_bus_console_read(devinfo, false);
+ 
+ 	brcmf_pcie_fwcon_timer(devinfo, true);
+@@ -4020,6 +4027,95 @@ static const struct brcmf_pcie_drvdata d
+ /* Forward declaration for pci_match_id() call */
+ static const struct pci_device_id brcmf_pcie_devid_table[];
+ 
++int brcmf_pcie_rnr_radio(struct device *dev)
++{
++	int domain;
++
++	if (!dev_is_pci(dev))
++		return -ENODEV;
++	domain = pci_domain_nr(to_pci_dev(dev)->bus);
++	return domain < ARRAY_SIZE(brcmf_pcie_rnr_dev) && brcmf_pcie_rnr_dev[domain] ?
++	       domain : -ENODEV;
++}
++
++int brcmf_rnr_get_info(unsigned int radio, struct brcmf_rnr_info *info)
++{
++	struct brcmf_pciedev_info *devinfo;
++	struct brcmf_pcie_shared_info *shared;
++	unsigned int sub, cpl, sz;
++
++	if (radio >= ARRAY_SIZE(brcmf_pcie_rnr_dev) || !brcmf_pcie_rnr_dev[radio])
++		return -ENODEV;
++	devinfo = brcmf_pcie_rnr_dev[radio];
++	shared = &devinfo->shared;
++	sz = devinfo->dma_idx_sz;
++	if (!devinfo->idxbuf || sz != 2)
++		return -EINVAL;
++	sub = shared->max_submissionrings;
++	cpl = shared->max_completionrings;
++	info->dev = &devinfo->pdev->dev;
++	info->regs = pci_resource_start(devinfo->pdev, 0);
++	info->tx_complete = shared->commonrings[BRCMF_D2H_MSGRING_TX_COMPLETE]->dma_handle;
++	info->h2d_w_idx = devinfo->idxbuf_dmahandle;
++	info->h2d_r_idx = info->h2d_w_idx + sub * sz;
++	info->d2h_w_idx = info->h2d_r_idx + sub * sz;
++	info->d2h_r_idx = info->d2h_w_idx + cpl * sz;
++	info->max_flowrings = shared->max_flowrings;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(brcmf_rnr_get_info);
++
++static struct brcmf_pub *brcmf_pcie_rnr_drvr(unsigned int radio)
++{
++	struct brcmf_bus *bus_if;
++
++	if (radio >= ARRAY_SIZE(brcmf_pcie_rnr_dev) || !brcmf_pcie_rnr_dev[radio])
++		return NULL;
++	bus_if = dev_get_drvdata(&brcmf_pcie_rnr_dev[radio]->pdev->dev);
++	return bus_if ? bus_if->drvr : NULL;
++}
++
++int brcmf_rnr_start(unsigned int radio, const struct brcmf_rnr_ops *ops, void *priv, u16 *rd)
++{
++	struct brcmf_pub *drvr = brcmf_pcie_rnr_drvr(radio);
++
++	return drvr ? brcmf_msgbuf_rnr_start(drvr, ops, priv, rd) : -ENODEV;
++}
++EXPORT_SYMBOL_GPL(brcmf_rnr_start);
++
++int brcmf_rnr_wake(unsigned int radio, u64 db_addr, u32 db_value)
++{
++	struct brcmf_pub *drvr = brcmf_pcie_rnr_drvr(radio);
++
++	return drvr ? brcmf_msgbuf_rnr_wake(drvr, db_addr, db_value) : -ENODEV;
++}
++EXPORT_SYMBOL_GPL(brcmf_rnr_wake);
++
++int brcmf_rnr_stop(unsigned int radio, u16 rd)
++{
++	struct brcmf_pub *drvr = brcmf_pcie_rnr_drvr(radio);
++
++	return drvr ? brcmf_msgbuf_rnr_stop(drvr, rd) : -ENODEV;
++}
++EXPORT_SYMBOL_GPL(brcmf_rnr_stop);
++
++int brcmf_rnr_tx_written(unsigned int radio, u16 *wr)
++{
++	struct brcmf_pub *drvr = brcmf_pcie_rnr_drvr(radio);
++
++	return drvr ? brcmf_msgbuf_rnr_tx_written(drvr, wr) : -ENODEV;
++}
++EXPORT_SYMBOL_GPL(brcmf_rnr_tx_written);
++
++void brcmf_rnr_detach(unsigned int radio)
++{
++	struct brcmf_pub *drvr = brcmf_pcie_rnr_drvr(radio);
++
++	if (drvr)
++		brcmf_msgbuf_rnr_detach(drvr);
++}
++EXPORT_SYMBOL_GPL(brcmf_rnr_detach);
++
+ static int
+ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ {
+@@ -4172,6 +4268,9 @@ brcmf_pcie_remove(struct pci_dev *pdev)
+ 	struct brcmf_pciedev_info *devinfo;
+ 	struct brcmf_bus *bus;
+ 
++	if (pci_domain_nr(pdev->bus) < ARRAY_SIZE(brcmf_pcie_rnr_dev))
++		brcmf_pcie_rnr_dev[pci_domain_nr(pdev->bus)] = NULL;
++
+ 	brcmf_dbg(PCIE, "Enter\n");
+ 
+ 	bus = dev_get_drvdata(&pdev->dev);
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.h
+@@ -11,4 +11,13 @@ struct brcmf_pciedev {
+ 	struct brcmf_pciedev_info *devinfo;
+ };
+ 
++#ifdef CONFIG_BRCMFMAC_PCIE
++int brcmf_pcie_rnr_radio(struct device *dev);
++#else
++static inline int brcmf_pcie_rnr_radio(struct device *dev)
++{
++	return -ENODEV;
++}
++#endif
++
+ #endif /* BRCMFMAC_PCIE_H */
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
+@@ -29,6 +29,8 @@
+ #include "proto.h"
+ #include "pcie.h"
+ #include "common.h"
++#include "msgbuf.h"
++#include <linux/brcmf_rnr.h>
+ 
+ #define MAX_WAIT_FOR_8021X_TX			msecs_to_jiffies(950)
+ 
+@@ -634,14 +636,45 @@ static int brcmf_netdev_open(struct net_
+ 	return 0;
+ }
+ 
++static int brcmf_netdev_setup_tc(struct net_device *ndev, enum tc_setup_type type,
++				 void *data)
++{
++	struct brcmf_if *ifp = netdev_priv(ndev);
++
++	return brcmf_msgbuf_rnr_setup_tc(ifp->drvr, ndev, type, data);
++}
++
+ static const struct net_device_ops brcmf_netdev_ops_pri = {
+ 	.ndo_open = brcmf_netdev_open,
+ 	.ndo_stop = brcmf_netdev_stop,
+ 	.ndo_start_xmit = brcmf_netdev_start_xmit,
+ 	.ndo_set_mac_address = brcmf_netdev_set_mac_address,
+-	.ndo_set_rx_mode = brcmf_netdev_set_multicast_list
++	.ndo_set_rx_mode = brcmf_netdev_set_multicast_list,
++	.ndo_setup_tc = brcmf_netdev_setup_tc
+ };
+ 
++int brcmf_rnr_flow_ring(struct net_device *ndev, const u8 *da, unsigned int *radio,
++			u16 *ring_id, u8 *ifidx)
++{
++	struct brcmf_if *ifp;
++	int err;
++
++	if (ndev->netdev_ops != &brcmf_netdev_ops_pri)
++		return -ENODEV;
++	ifp = netdev_priv(ndev);
++	err = brcmf_pcie_rnr_radio(ifp->drvr->bus_if->dev);
++	if (err < 0)
++		return err;
++	*radio = err;
++	*ifidx = ifp->ifidx;
++	/* creating a flowring is otherwise done from the transmit path alone */
++	netif_tx_lock_bh(ndev);
++	err = brcmf_msgbuf_rnr_flow_ring(ifp->drvr, ifp, da, ring_id);
++	netif_tx_unlock_bh(ndev);
++	return err;
++}
++EXPORT_SYMBOL_GPL(brcmf_rnr_flow_ring);
++
+ int brcmf_net_attach(struct brcmf_if *ifp, bool locked)
+ {
+ 	struct brcmf_pub *drvr = ifp->drvr;
+@@ -655,6 +688,11 @@ int brcmf_net_attach(struct brcmf_if *if
+ 	/* set appropriate operations */
+ 	ndev->netdev_ops = &brcmf_netdev_ops_pri;
+ 
++	if (brcmf_msgbuf_rnr_attached(drvr)) {
++		ndev->hw_features |= NETIF_F_HW_TC;
++		ndev->features |= NETIF_F_HW_TC;
++	}
++
+ 	ndev->needed_headroom += drvr->hdrlen;
+ 	ndev->ethtool_ops = &brcmf_ethtool_ops;
+ 
+--- /dev/null
++++ b/include/linux/brcmf_rnr.h
+@@ -0,0 +1,47 @@
++/* SPDX-License-Identifier: ISC */
++/* SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com> */
++/*
++ * What a radio on a BCA SoC hands to the packet processor of the SoC. On BCM4908 the Runner posts frames to a
++ * flowring of its own and reads the TX completions of the radio, passing on those of the host's frames.
++ */
++#ifndef _LINUX_BRCMF_RNR_H
++#define _LINUX_BRCMF_RNR_H
++
++#include <linux/types.h>
++#include <net/pkt_sched.h>
++
++struct device;
++struct net_device;
++
++struct brcmf_rnr_info {
++	struct device *dev;
++	phys_addr_t regs;		/* BAR0, for the doorbells of the radio */
++	dma_addr_t tx_complete;		/* the ring of TX completions */
++	dma_addr_t h2d_w_idx, h2d_r_idx, d2h_w_idx, d2h_r_idx;	/* the index arrays, 2-byte slots */
++	u16 max_flowrings;
++};
++
++struct brcmf_rnr_ops {
++	/* the next completion of a frame of the host; false when there is none */
++	bool (*tx_complete)(void *priv, u32 *request_id);
++	/* a flowring is about to open, or starts closing; runner: it is the Runner's */
++	void (*ring_state)(void *priv, u16 ring_id, dma_addr_t base, u16 items, u8 ifidx, bool runner, bool open);
++	int (*setup_tc)(void *priv, struct net_device *ndev, enum tc_setup_type type, void *data);
++};
++
++int brcmf_rnr_get_info(unsigned int radio, struct brcmf_rnr_info *info);
++/*
++ * The TX completions from here on are for the Runner, *rd the first it has to read. This works with frames in flight.
++ * Nothing rings it until brcmf_rnr_wake(); brcmf_rnr_stop() gives them back to the host from where the Runner stopped.
++ * The radio goes on ringing the Runner after that, it takes no other address: the caller closes the way to it first.
++ */
++int brcmf_rnr_start(unsigned int radio, const struct brcmf_rnr_ops *ops, void *priv, u16 *rd);
++int brcmf_rnr_wake(unsigned int radio, u64 db_addr, u32 db_value);
++int brcmf_rnr_stop(unsigned int radio, u16 rd);
++/* How far the radio has written the TX completions, while the Runner reads them: to see that it does */
++int brcmf_rnr_tx_written(unsigned int radio, u16 *wr);
++void brcmf_rnr_detach(unsigned int radio);
++/* The flowring of the Runner for this client: -EAGAIN while it is being created, -ENODEV if no radio of ours */
++int brcmf_rnr_flow_ring(struct net_device *ndev, const u8 *da, unsigned int *radio, u16 *ring_id, u8 *ifidx);
++
++#endif /* _LINUX_BRCMF_RNR_H */

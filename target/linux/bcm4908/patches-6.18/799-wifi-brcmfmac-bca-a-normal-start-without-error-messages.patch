@@ -19,7 +19,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
 ---
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
-@@ -2178,9 +2178,15 @@ brcmf_msgbuf_process_ring_config_respons
+@@ -2266,9 +2266,15 @@ brcmf_msgbuf_process_ring_config_respons
  	s16 status = (s16)le16_to_cpu(resp->compl_hdr.status);
  
  	/* One answer per soft-doorbell request of
@@ -66,7 +66,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  		return 0;
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
-@@ -3306,7 +3306,7 @@ static int brcmf_pcie_download_fw_nvram(
+@@ -3307,7 +3307,7 @@ static int brcmf_pcie_download_fw_nvram(
  			brcmf_pcie_provide_random_bytes(devinfo, address);
  		}
  	} else {

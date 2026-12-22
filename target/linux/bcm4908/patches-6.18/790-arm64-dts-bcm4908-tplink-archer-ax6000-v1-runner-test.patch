@@ -1,0 +1,101 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sat, 17 Oct 2026 15:30:00 +0200
+Subject: [PATCH] arm64: dts: bcm4908: Archer AX6000 v1: the Runner
+
+The Runner node and its reserved memory (32 + 44 MB) for the bcm4908-rdp
+driver, on the branch with the Runner. Without the Runner's microcode the
+driver leaves it off and the router works as one without it; the
+reservation takes the 76 MB either way. Needs the FPM power domain
+(BCM_PMB_FPM).
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- /dev/null
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-runner.dtsi
+@@ -0,0 +1,67 @@
++// SPDX-License-Identifier: GPL-2.0-only OR MIT
++/*
++ * The Runner of the BCM4908, for the bcm4908-rdp driver.
++ *
++ * The Runner (RDP, the packet processor) of the BCM4908 and what it needs from
++ * the system, as the stock firmware (TP-Link 1.4.3, Broadcom SDK 5.02L.05)
++ * sets it up:
++ *  - registers: the RDP block (4 cores, BBH, IH, SBPM, BPM, dispatcher; the
++ *    UniMACs of the Runner ports at +0xd4000) and the FPM, both outside the
++ *    soc bus (4908_map_part.h: RDP_PHYS_BASE/RDP_SIZE, FPM_PHYS_BASE/FPM_SIZE);
++ *  - interrupts: INTERRUPT_RUNNER_INTR0..9 = SPI 45..54, INTERRUPT_FPM_INTR =
++ *    SPI 56 (4908_intr.h); no other node of the board uses them; level high
++ *    like every SPI of this SoC in the stock device tree;
++ *  - power: the FPM's domain of the PMB controller (BCM_PMB_FPM, patch 779),
++ *    powered through the PMC's mailbox;
++ *  - memory: the packet buffer pool (32 MB, "buffer" for BcmMemReserveGetByName()
++ *    in rdp_drv_bpm.c) and the flow tables (44 MB). The stock kernel allocates
++ *    both just below 256 MB (0x0e000000 and 0x0b400000 on a running router); fixed
++ *    here at the same addresses. Both no-map (the stock maps the pool): the driver
++ *    maps them write-combining, as the Runner is not coherent with the CPU caches,
++ *    and memremap() refuses that for memory in the kernel's linear map.
++ *
++ * Only for the image variant with the Runner: the reservation alone takes
++ * 76 MB of RAM, whether the Runner node is enabled or not.
++ */
++
++/ {
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		runner_flow: runner-flow@b400000 {
++			reg = <0x0 0x0b400000 0x0 0x02c00000>;
++			no-map;
++		};
++
++		runner_buffer: runner-buffer@e000000 {
++			reg = <0x0 0x0e000000 0x0 0x02000000>;
++			no-map;
++		};
++	};
++
++	runner: runner@82200000 {
++		compatible = "brcm,bcm4908-runner";
++		reg = <0x0 0x82200000 0x0 0x100000>,
++		      <0x0 0x82c00000 0x0 0x80000>;
++		reg-names = "rdp", "fpm";
++		interrupts = <GIC_SPI 45 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 46 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 47 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 48 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 49 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 50 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 51 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 52 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 53 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 54 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 56 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "rnr0", "rnr1", "rnr2", "rnr3", "rnr4",
++				  "rnr5", "rnr6", "rnr7", "rnr8", "rnr9", "fpm";
++		power-domains = <&pmb BCM_PMB_FPM>;
++		memory-region = <&runner_buffer>, <&runner_flow>;
++		memory-region-names = "buffer", "flow";
++		status = "disabled";
++	};
++};
+--- a/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-tplink-archer-ax6000-v1.dts
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm4908-tplink-archer-ax6000-v1.dts
+@@ -5,6 +5,7 @@
+ #include <dt-bindings/leds/common.h>
+ 
+ #include "bcm4908.dtsi"
++#include "bcm4908-runner.dtsi"
+ 
+ / {
+ 	compatible = "tplink,archer-ax6000-v1", "brcm,bcm4908", "brcm,bcmbca";
+@@ -384,3 +385,8 @@
+ 		brcm,start-at-boot;
+ 	};
+ };
++
++/* the Runner for the bcm4908-rdp driver; without its microcode it stays off */
++&runner {
++	status = "okay";
++};
