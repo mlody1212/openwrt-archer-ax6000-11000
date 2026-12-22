@@ -1,0 +1,13 @@
+--- a/rdd_init.c
++++ b/rdd_init.c
+@@ -2019,7 +2019,9 @@
+     uint32_t                                tx_queue_id;
+ 
+     /* initialize WAN TX pointers table */
+-    wan_tx_pointers_table_ptr = ( RDD_WAN_TX_POINTERS_TABLE_DTS * )malloc( sizeof( RDD_WAN_TX_POINTERS_TABLE_DTS ) );
++    /* the Runner can be restarted: the table stays */
++    if ( wan_tx_pointers_table_ptr == NULL )
++        wan_tx_pointers_table_ptr = ( RDD_WAN_TX_POINTERS_TABLE_DTS * )malloc( sizeof( RDD_WAN_TX_POINTERS_TABLE_DTS ) );
+ 
+     if ( wan_tx_pointers_table_ptr == NULL)
+     {

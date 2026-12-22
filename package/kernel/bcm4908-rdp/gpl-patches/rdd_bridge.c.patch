@@ -1,0 +1,17 @@
+--- a/rdd_bridge.c
++++ b/rdd_bridge.c
+@@ -1407,10 +1407,13 @@
+     uint32_t subnet_id;
+     int32_t bridge_port_index;
+ 
+-    g_ether_type_filter_mode = (BL_LILAC_RDD_ETHER_TYPE_FILTER_MATRIX_DTS *)malloc(sizeof(BL_LILAC_RDD_ETHER_TYPE_FILTER_MATRIX_DTS));
++    /* the Runner can be restarted: the table stays */
++    if (g_ether_type_filter_mode == NULL)
++        g_ether_type_filter_mode = (BL_LILAC_RDD_ETHER_TYPE_FILTER_MATRIX_DTS *)malloc(sizeof(BL_LILAC_RDD_ETHER_TYPE_FILTER_MATRIX_DTS));
+ 
+     if (g_ether_type_filter_mode == NULL)
+         return (BL_LILAC_RDD_ERROR_MALLOC_FAILED);
++    memset(g_ether_type_filter_mode, 0, sizeof(*g_ether_type_filter_mode));
+ 
+     for (bridge_port = BL_LILAC_RDD_WAN_BRIDGE_PORT; bridge_port <= BL_LILAC_RDD_PCI_BRIDGE_PORT; bridge_port++)
+     {

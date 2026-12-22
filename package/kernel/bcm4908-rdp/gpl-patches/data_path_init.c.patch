@@ -32,3 +32,13 @@
  
  
  /* MACROS */
+@@ -1484,6 +1484,9 @@
+ int init_rdp_virtual_mem(void)
+ {
+ #ifdef USE_SOC_BASE_ADDR
++    /* the Runner can be restarted: the mapping stays */
++    if (soc_base_address)
++        return 0;
+     soc_base_address = (uint8_t*)bdmf_ioremap(RDP_PHYS_BASE, RDP_SIZE);
+     printk(_BBh_ "RDP Physical address=0x%x Virtual address = 0x%p"_BBnl_, RDP_PHYS_BASE, (void *)soc_base_address);
+ #endif

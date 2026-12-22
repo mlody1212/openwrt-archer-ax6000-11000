@@ -4,6 +4,7 @@
 #ifndef _RDP_DRV_H_
 #define _RDP_DRV_H_
 
+#include <linux/seq_file.h>
 #include <linux/types.h>
 
 struct device;

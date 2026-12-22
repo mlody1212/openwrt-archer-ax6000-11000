@@ -1,0 +1,12 @@
+--- a/rdp_drv_bpm.c
++++ b/rdp_drv_bpm.c
+@@ -85,6 +85,9 @@
+ void init_bpm_virt_base()
+ {
+ #ifdef __KERNEL__
++    /* the Runner can be restarted: the mapping stays */
++    if (g_bpm_virt_base)
++        return;
+     g_bpm_virt_base = (uint8_t*)ioremap((phys_addr_t)FPM_BPM_PHYS_ADDR, FPM_BPM_PHYS_SIZE);
+     printk("FPM_BPM phy_addr 0x%x,virt_addr 0x%lx\n", FPM_BPM_PHYS_ADDR, (uintptr_t)g_bpm_virt_base);
+ #endif
