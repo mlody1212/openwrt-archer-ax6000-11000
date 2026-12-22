@@ -1,0 +1,24 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# The Enable button of LuCI only removes "disabled". On a network that was never
+# set up (no key, encryption "none") that starts an open network straight into the
+# LAN. /lib/ax6000/wifi-config.sh writes WPA2 there since 2026-12-22, but it runs
+# once per router (marker /etc/ax6000-wifi-configured), so a router that keeps its
+# settings across sysupgrade gets it here. Only the default networks that are off
+# and have no key are touched: a network that is on stays as it is.
+
+changed=
+for s in $(uci -q show wireless | sed -n "s/^wireless\.\(default_radio[0-9]*\)=wifi-iface$/\1/p"); do
+	[ "$(uci -q get "wireless.$s.disabled")" = 1 ] || continue
+	[ -z "$(uci -q get "wireless.$s.key")" ] || continue
+	case "$(uci -q get "wireless.$s.encryption")" in
+	""|none) ;;
+	*) continue ;;
+	esac
+	uci -q set "wireless.$s.encryption=psk2"
+	changed=1
+done
+[ -n "$changed" ] && uci -q commit wireless
+
+exit 0
