@@ -104,7 +104,6 @@ struct rdp_mem rdp_buffer, rdp_flow;
 
 extern bdmf_fastlock int_lock_irq;
 extern uint32_t g_cpu_tx_pending_free_indexes_counter;
-extern uint32_t g_cpu_tx_sent_abs_packets_counter;
 
 /* data_path_init.c */
 extern struct device *rdp_dummy_dev;
@@ -151,13 +150,17 @@ struct rdp_priv {
 	u16 *pred[4];		/* prediction tables, likewise */
 	struct dentry *dbg;
 	bool started;
+	bool powered;		/* holds the FPM's power domain */
+	bool failed;		/* the last restart did not come to its end */
 	bool rx_up;
 	unsigned int mhz;
 	struct delayed_work wd;
 	unsigned long wd_next;		/* the next full check */
 	u32 wd_tx_frames[2];
 	u64 wd_tx_sent[2];
+	u32 wd_tx_paused[2];
 	unsigned int wd_tx_stuck[2];
+	bool wd_tx_new[2];		/* count anew: the first check, or one after a restart */
 	unsigned int wd_message, wd_stall, wd_busy, wd_fpm, wd_recent, wd_last_reason;
 	unsigned long wd_gave_up, mem_next;
 	u64 wd_overlong;
@@ -534,20 +537,45 @@ int bcm_pmb_rdp_reset(void);
  */
 static int rdp_block_reset(struct rdp_priv *p)
 {
-	int err;
+	int err, ret;
 
-	pm_runtime_put_sync(p->dev);
+	if (p->powered)
+		pm_runtime_put_sync(p->dev);
 	err = bcm_pmb_rdp_reset();
-	if (err)
-		return err;
 	usleep_range(1000, 2000);
-	return pm_runtime_resume_and_get(p->dev);
+	/* also after an error: the next try, or the removal of the driver, puts it again */
+	ret = pm_runtime_resume_and_get(p->dev);
+	p->powered = !ret;
+	/* runtime PM keeps an error and refuses every later try */
+	if (ret)
+		pm_runtime_set_suspended(p->dev);
+	return err ?: ret;
 }
 
 extern void rdd_cpu_tx_stuck_clear(void);
 extern void rdd_restart_clear(void);
 extern void rdd_tm_restart_clear(void);
-extern void rdd_exit(void);
+
+#ifdef RDP_TEST
+/* for the lab: how many of the next restarts fail, with the block off and with the datapath up */
+static int test_fail[2];
+module_param_array(test_fail, int, NULL, 0644);
+
+/* and an end of the list of sent frames that is not in the list, still in the page the list has for itself */
+static int test_tail_set(const char *val, const struct kernel_param *kp)
+{
+	int err = rdp_hw_lock();
+
+	if (err)
+		return err;
+	MWRITE_32((u8 *)DEVICE_ADDRESS(RUNNER_COMMON_0_OFFSET) + FREE_SKB_INDEXES_DDR_FIFO_TAIL_ADDRESS,
+		  g_free_skb_indexes_fifo_table_physical_address + g_cpu_tx_abs_packet_limit * 2 + 8);
+	rdp_hw_unlock();
+	return 0;
+}
+static const struct kernel_param_ops test_tail_ops = { .set = test_tail_set };
+module_param_cb(test_tail, &test_tail_ops, NULL, 0200);
+#endif
 
 static int rdp_restart_locked(struct rdp_priv *p)
 {
@@ -560,19 +588,33 @@ static int rdp_restart_locked(struct rdp_priv *p)
 	rdp_net_quiesce();
 	rdp_rx_quiesce();
 	rdp_tx_quiesce();
-	rdd_exit();
 
 	rdp_block_down = true;
 	err = rdp_block_reset(p);
+#ifdef RDP_TEST
+	if (!err && test_fail[0] > 0) {
+		test_fail[0]--;
+		err = -EIO;
+	}
+#endif
 	if (err) {
 		dev_err(p->dev, "reset of the Runner block: %d\n", err);
 		return err;
 	}
 	rdp_block_down = false;
+	/* nothing of the Runner reads or writes them any more */
+	rdp_dhd_release();
+	rdp_tx_release();
 	rdd_cpu_tx_stuck_clear();
 	rdd_restart_clear();
 	rdd_tm_restart_clear();
 	err = rdp_start(p, p->mhz);
+#ifdef RDP_TEST
+	if (!err && test_fail[1] > 0) {
+		test_fail[1]--;
+		err = -EIO;
+	}
+#endif
 	if (err) {
 		dev_err(p->dev, "datapath not back up: %d\n", err);
 		return err;
@@ -589,7 +631,44 @@ static int rdp_restart_locked(struct rdp_priv *p)
 		}
 		rdp_net_resume();
 	}
+	/* what went with the restart is not waiting any more */
+	p->wd_tx_new[0] = true;
+	p->wd_tx_new[1] = true;
 	dev_warn(p->dev, "Runner back up after %lld ms\n", ktime_ms_delta(ktime_get(), t0));
+	return 0;
+}
+
+/*
+ * One restart at a time, with all that comes before and after it: the watchdog and the debugfs file both start one, and
+ * a failed one moves the LAN. Before every other lock.
+ */
+static DEFINE_MUTEX(rdp_restart_mutex);
+
+static int rdp_restart_all(struct rdp_priv *p, bool lan_too)
+{
+	int err;
+
+	rdp_fc_test_forget();
+	rdp_flow_quiesce();
+	rtnl_lock();
+	mutex_lock(&rdp_hw_mutex);
+	err = rdp_restart_locked(p);
+	WRITE_ONCE(p->failed, !!err);
+	mutex_unlock(&rdp_hw_mutex);
+	rtnl_unlock();
+	/* it did not come back: bcm4908_enet carries the LAN */
+	if (err) {
+		rdp_lan_back();
+		return err;
+	}
+	rdp_dhd_resume();
+	rdp_flow_restart();
+	/* a failed one before this has moved the LAN away; without the rings (rx_up) it would be dead on the Runner */
+	if (lan_too && lan && p->rx_up && !READ_ONCE(rdp_lan_conduit)) {
+		err = rdp_lan_cutover();
+		if (err)
+			dev_err(p->dev, "the LAN stays on bcm4908_enet: %d\n", err);
+	}
 	return 0;
 }
 
@@ -600,20 +679,9 @@ int rdp_restart(void)
 
 	if (!p || !p->started)
 		return -ENODEV;
-	rdp_fc_test_forget();
-	rdp_flow_quiesce();
-	rtnl_lock();
-	mutex_lock(&rdp_hw_mutex);
-	err = rdp_restart_locked(p);
-	mutex_unlock(&rdp_hw_mutex);
-	rtnl_unlock();
-	/* it did not come back: bcm4908_enet carries the LAN */
-	if (err) {
-		rdp_lan_back();
-	} else {
-		rdp_dhd_resume();
-		rdp_flow_restart();
-	}
+	mutex_lock(&rdp_restart_mutex);
+	err = rdp_restart_all(p, !p->wd_gave_up);
+	mutex_unlock(&rdp_restart_mutex);
 	return err;
 }
 
@@ -660,31 +728,42 @@ int rdp_core_ping(unsigned int core, u32 *us)
 #define RDP_WD_FPM	BIT(4)
 #define RDP_WD_CPU_TX	BIT(5)
 #define RDP_WD_WIFI_TX	BIT(6)
+#define RDP_WD_DOWN	BIT(7)	/* the last restart failed */
 #define RDP_WD_TX_SENT	16	/* frames from the CPU with none on the wire */
 #define RDP_WD_TICKS	3	/* checks with this evidence before a reset; RDP_WD_MEMORY does not wait */
 #define RDP_WD_RESETS	5	/* something a reset does not cure: no reset loop */
+#define RDP_WD_DOWN_RETRY_S	60U	/* after giving up, if the Runner did not even come back */
 #define RDP_WD_ROUNDS	10000
 #define RDP_WD_FPM_LOW	16384	/* free tokens of 131072 */
 #define RDP_WD_IDLE_BIT	BIT(21)
 
 static const struct {
+	const char *name;
 	u32 runner, sram;
 } rdp_fixed[] = {
-	{ RUNNER_PRIVATE_0_OFFSET, DS_CONNECTION_TABLE_CONFIG_ADDRESS },
-	{ RUNNER_PRIVATE_1_OFFSET, US_CONNECTION_TABLE_CONFIG_ADDRESS },
-	{ RUNNER_PRIVATE_0_OFFSET, DS_CONTEXT_TABLE_CONFIG_ADDRESS },
-	{ RUNNER_PRIVATE_0_OFFSET, DS_CONTEXT_CONTINUATION_TABLE_CONFIG_ADDRESS },
-	{ RUNNER_PRIVATE_1_OFFSET, US_CONTEXT_CONTINUATION_TABLE_CONFIG_ADDRESS },
-	{ RUNNER_PRIVATE_0_OFFSET, DS_BPM_DDR_BUFFERS_BASE_ADDRESS },
-	{ RUNNER_PRIVATE_0_OFFSET, DS_BPM_DDR_1_BUFFERS_BASE_ADDRESS },
-	{ RUNNER_PRIVATE_0_OFFSET, DS_BPM_DDR_OPTIMIZED_BUFFERS_BASE_ADDRESS },
-	{ RUNNER_PRIVATE_0_OFFSET, DS_BPM_DDR_1_OPTIMIZED_BUFFERS_BASE_ADDRESS },
-	{ RUNNER_PRIVATE_1_OFFSET, US_BPM_DDR_BUFFERS_BASE_ADDRESS },
-	{ RUNNER_PRIVATE_1_OFFSET, US_BPM_DDR_1_BUFFERS_BASE_ADDRESS },
-	{ RUNNER_PRIVATE_1_OFFSET, US_BPM_DDR_OPTIMIZED_BUFFERS_BASE_ADDRESS },
-	{ RUNNER_PRIVATE_1_OFFSET, US_BPM_DDR_1_OPTIMIZED_BUFFERS_BASE_ADDRESS },
+	{ "DS keys", RUNNER_PRIVATE_0_OFFSET, DS_CONNECTION_TABLE_CONFIG_ADDRESS },
+	{ "US keys", RUNNER_PRIVATE_1_OFFSET, US_CONNECTION_TABLE_CONFIG_ADDRESS },
+	{ "DS contexts", RUNNER_PRIVATE_0_OFFSET, DS_CONTEXT_TABLE_CONFIG_ADDRESS },
+	{ "DS list continuation", RUNNER_PRIVATE_0_OFFSET, DS_CONTEXT_CONTINUATION_TABLE_CONFIG_ADDRESS },
+	{ "US list continuation", RUNNER_PRIVATE_1_OFFSET, US_CONTEXT_CONTINUATION_TABLE_CONFIG_ADDRESS },
+	{ "DS buffers", RUNNER_PRIVATE_0_OFFSET, DS_BPM_DDR_BUFFERS_BASE_ADDRESS },
+	{ "DS buffers 1", RUNNER_PRIVATE_0_OFFSET, DS_BPM_DDR_1_BUFFERS_BASE_ADDRESS },
+	{ "DS buffers, optimized", RUNNER_PRIVATE_0_OFFSET, DS_BPM_DDR_OPTIMIZED_BUFFERS_BASE_ADDRESS },
+	{ "DS buffers 1, optimized", RUNNER_PRIVATE_0_OFFSET, DS_BPM_DDR_1_OPTIMIZED_BUFFERS_BASE_ADDRESS },
+	{ "US buffers", RUNNER_PRIVATE_1_OFFSET, US_BPM_DDR_BUFFERS_BASE_ADDRESS },
+	{ "US buffers 1", RUNNER_PRIVATE_1_OFFSET, US_BPM_DDR_1_BUFFERS_BASE_ADDRESS },
+	{ "US buffers, optimized", RUNNER_PRIVATE_1_OFFSET, US_BPM_DDR_OPTIMIZED_BUFFERS_BASE_ADDRESS },
+	{ "US buffers 1, optimized", RUNNER_PRIVATE_1_OFFSET, US_BPM_DDR_1_OPTIMIZED_BUFFERS_BASE_ADDRESS },
 };
 static_assert(ARRAY_SIZE(rdp_fixed) == ARRAY_SIZE(rdp_fixed_value));
+
+/* what the watchdog saw when it called the Runner stopped, printed when it is back: the console is slow */
+static struct {
+	u32 want[ARRAY_SIZE(rdp_fixed)], have[ARRAY_SIZE(rdp_fixed)];
+	bool free_list;
+	u64 waiting[2];
+	u32 paused[2];
+} rdp_wd_seen;
 
 static void rdp_fixed_read(u32 *v)
 {
@@ -694,12 +773,46 @@ static void rdp_fixed_read(u32 *v)
 		MREAD_32((u8 *)DEVICE_ADDRESS(rdp_fixed[i].runner) + rdp_fixed[i].sram, v[i]);
 }
 
+/* read again before it counts: a restart for one bad read would be a stop of our own making */
 static bool rdp_fixed_changed(void)
 {
-	u32 v[ARRAY_SIZE(rdp_fixed)];
+	u32 first[ARRAY_SIZE(rdp_fixed)], v[ARRAY_SIZE(rdp_fixed)];
+	unsigned int i;
 
+	rdp_fixed_read(first);
+	if (!memcmp(first, rdp_fixed_value, sizeof(first)) && rdp_tx_free_list_ok())
+		return false;
+	udelay(10);
 	rdp_fixed_read(v);
-	return memcmp(v, rdp_fixed_value, sizeof(v)) != 0;
+	rdp_wd_seen.free_list = !rdp_tx_free_list_ok();
+	if (!memcmp(v, rdp_fixed_value, sizeof(v)) && !rdp_wd_seen.free_list) {
+		for (i = 0; i < ARRAY_SIZE(first); i++)
+			if (first[i] != v[i])
+				pr_warn_ratelimited("bcm4908-rdp: %s read 0x%08x once, then 0x%08x again\n", rdp_fixed[i].name,
+						    first[i], v[i]);
+		return false;
+	}
+	memcpy(rdp_wd_seen.want, rdp_fixed_value, sizeof(v));
+	memcpy(rdp_wd_seen.have, v, sizeof(v));
+	return true;
+}
+
+static void rdp_wd_report(struct rdp_priv *p, unsigned int reason)
+{
+	unsigned int i;
+
+	if (reason & RDP_WD_MEMORY) {
+		for (i = 0; i < ARRAY_SIZE(rdp_fixed); i++)
+			if (rdp_wd_seen.have[i] != rdp_wd_seen.want[i])
+				dev_err(p->dev, "it had changed: %s 0x%08x, was 0x%08x\n", rdp_fixed[i].name,
+					rdp_wd_seen.have[i], rdp_wd_seen.want[i]);
+		if (rdp_wd_seen.free_list)
+			dev_err(p->dev, "the list of sent frames was wrong\n");
+	}
+	for (i = 0; reason & RDP_WD_CPU_TX && i < 2; i++)
+		if (rdp_wd_seen.waiting[i])
+			dev_err(p->dev, "%s: %llu frames waiting, %u pause frames from the other end meanwhile\n",
+				i ? "WAN" : "LAN", rdp_wd_seen.waiting[i], rdp_wd_seen.paused[i]);
 }
 
 /* a core that is not idle a good half of the time */
@@ -736,14 +849,15 @@ static unsigned int rdp_wd_check(struct rdp_priv *p)
 {
 	u32 in, dropped, tx;
 	unsigned int core, way, reason = 0;
-	u64 out, frames[2];
+	u64 out, frames;
 
 	if (rdp_fixed_changed())
 		reason |= RDP_WD_MEMORY;
 
 	/*
-	 * Worth a report, not a reset: its length has 12 bits, so it fits the 4096-byte buffer, and a host
-	 * sending jumbo frames at the WAN socket must not be able to reset the Runner.
+	 * Worth a report, not a reset: the BBH drops what is longer than the 1536 bytes data_path_init() gives it, far
+	 * below the 4096 of a buffer, and a host sending jumbo frames at the WAN socket must not be able to reset the
+	 * Runner.
 	 */
 	if (READ_ONCE(rdp_rx_overlong) != p->wd_overlong) {
 		p->wd_overlong = READ_ONCE(rdp_rx_overlong);
@@ -790,19 +904,26 @@ static unsigned int rdp_wd_check(struct rdp_priv *p)
 
 	/*
 	 * The cores can all answer while the frames of the CPU go nowhere: the Runner takes them and the EMAC
-	 * sends nothing. Each way apart, one can stand with the other working.
+	 * sends nothing. Each way apart, one can stand with the other working. Each has a counter of its own that only
+	 * grows: the difference of two counters read one after the other can go below zero.
 	 */
-	frames[0] = rdp_lan_tx_frames();
-	frames[1] = READ_ONCE(g_cpu_tx_sent_abs_packets_counter) - frames[0];
 	for (way = 0; way < 2; way++) {
+		/* the EMAC first: a frame given to the Runner after that moves its counter later on */
 		tx = rdp_emac_tx_frames(way);
-		if (tx != p->wd_tx_frames[way]) {
+		frames = way ? rdp_net_tx_frames() : rdp_lan_tx_frames();
+		rdp_wd_seen.waiting[way] = 0;
+		if (tx != p->wd_tx_frames[way] || p->wd_tx_new[way]) {
+			p->wd_tx_new[way] = false;
 			p->wd_tx_frames[way] = tx;
-			p->wd_tx_sent[way] = frames[way];
+			p->wd_tx_sent[way] = frames;
+			p->wd_tx_paused[way] = rdp_emac_pause_frames(way);
 			p->wd_tx_stuck[way] = 0;
-		} else if (frames[way] - p->wd_tx_sent[way] > RDP_WD_TX_SENT) {
-			if (++p->wd_tx_stuck[way] >= RDP_WD_TICKS)
+		} else if (frames - p->wd_tx_sent[way] > RDP_WD_TX_SENT) {
+			if (++p->wd_tx_stuck[way] >= RDP_WD_TICKS) {
+				rdp_wd_seen.waiting[way] = frames - p->wd_tx_sent[way];
+				rdp_wd_seen.paused[way] = rdp_emac_pause_frames(way) - p->wd_tx_paused[way];
 				reason |= RDP_WD_CPU_TX;
+			}
 		}
 	}
 	if (rdp_dhd_stalled(RDP_WD_TICKS))
@@ -903,11 +1024,15 @@ static void rdp_wd_give_up(struct rdp_priv *p, unsigned int reason)
 {
 	dev_err(p->dev, "Runner stopped again (0x%x), no more resets for %u s, the LAN on bcm4908_enet\n", reason,
 		READ_ONCE(wd_retry_s));
+	mutex_lock(&rdp_restart_mutex);
 	p->wd_gave_up = jiffies | 1;
 	rdp_lan_back();
 	rdp_dhd_hold(true);
 	/* the flows go with its tables, and the WAN socket may yet work */
-	rdp_restart();
+	if (rdp_restart_all(p, false))
+		dev_err(p->dev, "it did not come back, the WAN is down, next try in %u s\n",
+			min(READ_ONCE(wd_retry_s), RDP_WD_DOWN_RETRY_S));
+	mutex_unlock(&rdp_restart_mutex);
 }
 
 static void rdp_wd_try_again(struct rdp_priv *p)
@@ -915,23 +1040,32 @@ static void rdp_wd_try_again(struct rdp_priv *p)
 	int err;
 
 	dev_warn(p->dev, "trying the Runner again\n");
+	mutex_lock(&rdp_restart_mutex);
 	p->wd_gave_up = 0;
 	p->wd_recent = 0;
 	rdp_wd_resets++;
 	rdp_dhd_hold(false);
-	err = rdp_restart();
-	if (!err && lan)
-		err = rdp_lan_cutover();
-	if (err) {
-		dev_err(p->dev, "the Runner did not come back: %d\n", err);
+	err = rdp_restart_all(p, true);
+	if (err || (lan && p->rx_up && !READ_ONCE(rdp_lan_conduit))) {
+		if (err)
+			dev_err(p->dev, "the Runner did not come back: %d\n", err);
 		p->wd_gave_up = jiffies | 1;
+		rdp_dhd_hold(true);
 	}
+	mutex_unlock(&rdp_restart_mutex);
+}
+
+/* is somebody there to restart it? */
+bool rdp_wd_active(void)
+{
+	return READ_ONCE(watchdog) > 0 && !READ_ONCE(rdp_self->wd_gave_up);
 }
 
 static void rdp_wd_fn(struct work_struct *w)
 {
 	struct rdp_priv *p = container_of(to_delayed_work(w), struct rdp_priv, wd);
 	int period = READ_ONCE(watchdog);
+	unsigned long retry;
 	unsigned int reason = 0;
 
 	/*
@@ -942,7 +1076,7 @@ static void rdp_wd_fn(struct work_struct *w)
 		bool changed = false;
 
 		if (!rdp_hw_lock()) {
-			changed = rdp_fixed_changed();
+			changed = !p->failed && rdp_fixed_changed();
 			rdp_hw_unlock();
 		}
 		if (!changed) {
@@ -952,14 +1086,24 @@ static void rdp_wd_fn(struct work_struct *w)
 	}
 	p->wd_next = jiffies + max(period, 1) * HZ;
 
-	if (p->wd_gave_up && time_after(jiffies, p->wd_gave_up + READ_ONCE(wd_retry_s) * HZ))
+	/* with the Runner down the WAN is dead: then every minute */
+	retry = READ_ONCE(p->failed) ? min(READ_ONCE(wd_retry_s), RDP_WD_DOWN_RETRY_S) : READ_ONCE(wd_retry_s);
+	if (p->wd_gave_up && time_after(jiffies, p->wd_gave_up + retry * HZ))
 		rdp_wd_try_again(p);
 	if (!rdp_hw_lock()) {
-		rdp_emac_stats_update();
-		if (period > 0 && !p->wd_gave_up)
-			reason = rdp_wd_check(p);
+		if (!p->failed) {
+			rdp_emac_stats_update();
+			if (period > 0 && !p->wd_gave_up)
+				reason = rdp_wd_check(p);
+		}
 		rdp_hw_unlock();
 	}
+	/*
+	 * Nothing to look at after a failed restart: the block may be off, and its rings are not up. Only another try
+	 * helps, and with the watchdog off nobody else makes one.
+	 */
+	if (READ_ONCE(p->failed) && !p->wd_gave_up)
+		reason = RDP_WD_DOWN;
 
 	if (time_after_eq(jiffies, p->mem_next)) {
 		p->mem_next = jiffies + 10 * HZ;
@@ -984,6 +1128,7 @@ static void rdp_wd_fn(struct work_struct *w)
 			dev_err(p->dev, "Runner stopped (0x%x), reset %u\n", reason, rdp_wd_resets);
 			rdp_restart();
 		}
+		rdp_wd_report(p, reason);
 	}
 	if (period > 0 && !p->wd_gave_up)
 		schedule_delayed_work(&p->wd, HZ / 10);
@@ -1059,6 +1204,7 @@ static int rdp_probe(struct platform_device *pdev)
 	err = pm_runtime_resume_and_get(dev);
 	if (err)
 		return dev_err_probe(dev, err, "FPM power\n");
+	p->powered = true;
 
 	/*
 	 * The Runner clock: the parameter, else the SoC's from the device tree, else what
@@ -1121,8 +1267,12 @@ static int rdp_probe(struct platform_device *pdev)
 		dev_err(dev, "CPU rings not set up\n");
 	else
 		p->rx_up = rx;
+	p->wd_tx_new[0] = true;
+	p->wd_tx_new[1] = true;
 	if (p->rx_up && lan) {
+		mutex_lock(&rdp_restart_mutex);
 		err = rdp_lan_cutover();
+		mutex_unlock(&rdp_restart_mutex);
 		if (err)
 			dev_err(dev, "LAN stays on bcm4908_enet: %d\n", err);
 	}
@@ -1143,7 +1293,8 @@ static void rdp_remove(struct platform_device *pdev)
 	remove_proc_entry("bcm4908-rdp", NULL);
 	debugfs_remove_recursive(p->dbg);
 	rdp_release_firmware(p);
-	pm_runtime_put(&pdev->dev);
+	if (p->powered)
+		pm_runtime_put(&pdev->dev);
 }
 
 static const struct of_device_id rdp_of_match[] = {

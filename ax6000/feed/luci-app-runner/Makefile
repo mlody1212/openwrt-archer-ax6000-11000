@@ -8,7 +8,7 @@ LUCI_PKGARCH:=all
 
 # Explicit version for the package manager, as in luci-app-rejestrator: bump it with every change that goes out.
 PKG_VERSION:=1.3.0
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 
 include $(TOPDIR)/feeds/luci/luci.mk
 

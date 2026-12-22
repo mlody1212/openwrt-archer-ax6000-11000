@@ -28,6 +28,7 @@
 #define RDP_SF2_CTRL		0x800c0000
 #define RDP_SF2_P8_RDP_SEL	BIT(16)
 #define RDP_ENET_RX_CFG		0x80002a00	/* ENET_DMA_CH0_CFG: enable, int stat, int mask */
+#define RDP_ENET_RX_INTS	0x7		/* ENET_DMA_INT_DEFAULTS of bcm4908_enet.c */
 #define RDP_LAN_QUEUE		256		/* frames per logical EMAC, the Runner's own limit is its FIFO */
 
 struct net_device *rdp_lan_conduit;
@@ -35,8 +36,6 @@ struct net_device *rdp_lan_conduit;
 static struct net_device *rdp_lan_dev;
 static const struct net_device_ops *rdp_lan_saved_ops;
 static struct net_device_ops rdp_lan_ops;
-static u32 rdp_lan_enet_mask;
-static bool rdp_lan_enet_stopped;
 static u64 rdp_lan_tx, rdp_lan_tx_err, rdp_lan_tx_bad;
 
 u64 rdp_lan_tx_frames(void)
@@ -128,7 +127,7 @@ static netdev_tx_t rdp_lan_xmit(struct sk_buff *skb, struct net_device *dev)
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
 	}
-	rdp_lan_tx++;
+	WRITE_ONCE(rdp_lan_tx, rdp_lan_tx + 1);
 	dev->stats.tx_packets++;
 	dev->stats.tx_bytes += len;
 	return NETDEV_TX_OK;
@@ -142,21 +141,21 @@ bad:
 static void rdp_lan_enet_rx(bool on)
 {
 	void __iomem *r = ioremap(RDP_ENET_RX_CFG, 0x10);
+	unsigned int i;
 
 	if (!r)
 		return;
-	if (on && rdp_lan_enet_stopped) {
-		writel(rdp_lan_enet_mask, r + 8);
+	if (on) {
+		writel(RDP_ENET_RX_INTS, r + 8);
 		writel(readl(r) | 1, r);
-		rdp_lan_enet_stopped = false;
-	} else if (!on) {
-		/* its NAPI turns the channel on again after every poll: no interrupt, no poll */
-		if (!rdp_lan_enet_stopped)
-			rdp_lan_enet_mask = readl(r + 8);
+	}
+	/* a poll of its NAPI that is under way turns both on again at its end; no interrupt, no other poll */
+	for (i = 0; !on && i < 10; i++) {
 		writel(0, r + 8);
-		msleep(20);
 		writel(readl(r) & ~1U, r);
-		rdp_lan_enet_stopped = true;
+		msleep(20);
+		if (!readl(r + 8) && !(readl(r) & 1))
+			break;
 	}
 	iounmap(r);
 }
@@ -268,8 +267,12 @@ void rdp_lan_back(void)
 	}
 	WRITE_ONCE(rdp_lan_conduit, NULL);
 	WRITE_ONCE(dev->netdev_ops, rdp_lan_saved_ops);
-	rdp_lan_enet_rx(true);
 	unregister_netdevice_notifier(&rdp_lan_nb);
+	/* closed it has no buffers to receive into, and opening it turns the channel on */
+	rtnl_lock();
+	if (netif_running(dev))
+		rdp_lan_enet_rx(true);
+	rtnl_unlock();
 	rdp_net_lan_needs_ring(false);
 	synchronize_net();
 	netif_wake_queue(dev);

@@ -47,6 +47,7 @@ struct rdp_dhd_ring {
 struct rdp_dhd_radio {
 	unsigned int idx;
 	bool on, wanted, ready;
+	bool ring;			/* its completion ring is there */
 	struct brcmf_rnr_info info;
 	rdpa_dhd_wakeup_info_t wake;
 	struct rdp_dhd_ring *table;
@@ -176,6 +177,13 @@ static const struct brcmf_rnr_ops rdp_dhd_ops = {
 
 extern int flow_ring_format[];
 
+static void rdp_dhd_release_one(struct rdp_dhd_radio *r)
+{
+	if (r->ring)
+		rdd_dhd_helper_dhd_complete_ring_destroy(r->idx, RDP_DHD_COMPLETE_ITEMS);
+	r->ring = false;
+}
+
 /* A radio goes through the Runner: the Runner set up for it, from slot rd of the completions, with the lock held */
 static int rdp_dhd_configure(struct rdp_dhd_radio *r, u16 rd)
 {
@@ -183,6 +191,8 @@ static int rdp_dhd_configure(struct rdp_dhd_radio *r, u16 rd)
 	rdpa_dhd_init_cfg_t cfg = {};
 	int err;
 
+	/* still there after a try that failed */
+	rdp_dhd_release_one(r);
 	/* addresses as the Runner sees them: DHD_VTOP() of rdd_dhd_helper.c leaves these as they are */
 	cfg.tx_complete_flow_ring_base_addr = (void *)(uintptr_t)r->info.tx_complete;
 	cfg.r2d_wr_arr_base_phys_addr = r->info.h2d_w_idx;
@@ -204,6 +214,7 @@ static int rdp_dhd_configure(struct rdp_dhd_radio *r, u16 rd)
 		return err;
 	rdd_dhd_helper_aggregation_bypass_tcp_pktlen_set(r->idx, RDP_DHD_TCP_PKTLEN);
 	err = rdd_dhd_helper_dhd_complete_ring_create(r->idx, RDP_DHD_COMPLETE_ITEMS) ? -ENOMEM : 0;
+	r->ring = !err;
 	if (err)
 		return err;
 	/* it keeps these as they come from the radio, in little endian; these macros swap */
@@ -313,7 +324,6 @@ static void rdp_dhd_quiesce_one(struct rdp_dhd_radio *r)
 		dev_err(r->info.dev, "the TX completions did not get back to the host\n");
 	WRITE_ONCE(r->ready, false);
 	rdd_dhd_mode_enable(r->idx, 0);
-	rdd_dhd_helper_dhd_complete_ring_destroy(r->idx, RDP_DHD_COMPLETE_ITEMS);
 }
 
 void rdp_dhd_quiesce(void)
@@ -323,6 +333,15 @@ void rdp_dhd_quiesce(void)
 	for (i = 0; i < RDP_DHD_RADIOS; i++)
 		if (rdp_dhd_radios[i].on)
 			rdp_dhd_quiesce_one(&rdp_dhd_radios[i]);
+}
+
+/* the Runner writes the completion rings: around a restart they go when the block has been off */
+void rdp_dhd_release(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < RDP_DHD_RADIOS; i++)
+		rdp_dhd_release_one(&rdp_dhd_radios[i]);
 }
 
 /*
@@ -338,6 +357,7 @@ static void rdp_dhd_stop(struct rdp_dhd_radio *r)
 		return;
 	if (r->on) {
 		rdp_dhd_quiesce_one(r);
+		rdp_dhd_release_one(r);
 		dev_info(r->info.dev, "Wi-Fi through the Runner off\n");
 	}
 	rdp_hw_unlock();

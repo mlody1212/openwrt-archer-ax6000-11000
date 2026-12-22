@@ -10,7 +10,9 @@ It also takes the 2.5G WAN socket over from the switch, so the WAN and LAN 5-8 w
 
 - **The Runner stops now and then.** In 41 days on a router in daily use it stopped five times, and the driver's
   watchdog restarted it in about a second each time. Three times words in the Runner's own memory had changed
-  (`Runner stopped (0x1)`), twice frames from the CPU no longer went out (`0x20`). The causes are not known.
+  (`Runner stopped (0x1)`), and why is not known. The log names the word now. The other two (`0x20`) were probably
+  false alarms: with next to no traffic on the WAN, the watchdog could miscount and restart a Runner that was fine.
+  That is fixed.
 - **That router restarted by itself once with this driver**, on 2 December 2026, and nothing in the logs says why.
   It had done so once before, on an image without the driver.
 - **Only routed traffic is accelerated.** Bridged traffic, for example on a router used as an access point, goes

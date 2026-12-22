@@ -142,6 +142,7 @@ extern uint32_t g_cpu_tx_pending_free_indexes_counter;
 extern uint32_t g_cpu_tx_sent_abs_packets_counter;
 extern uint32_t g_cpu_tx_no_free_skb_counter;
 extern uint32_t g_cpu_tx_queue_full_counter;
+uint32_t g_cpu_tx_free_list_errors;	/* gpl/rdd_cpu.h */
 
 /* every buffer the Runner has handed back, not only past 64 pending as rdd_cpu_tx() does */
 static void rdp_tx_reclaim(struct work_struct *w);
@@ -158,24 +159,64 @@ void rdp_tx_reclaim_now(void)
 
 static void rdp_tx_reclaim(struct work_struct *w)
 {
+	/* nobody there to restart the Runner: go on through a damaged list, a few entries at a time */
+	if (!rdp_wd_active())
+		WRITE_ONCE(g_cpu_tx_free_list_errors, 0);
 	rdp_tx_reclaim_now();
 	schedule_delayed_work(&rdp_tx_reclaim_work, HZ / 10);
 }
 
-/* the Runner is about to be reset: nothing it holds comes back by itself */
+/* the Runner is about to be reset: no more frames for it, none taken back */
 void rdp_tx_quiesce(void)
+{
+	rdp_tm_ready = false;
+	cancel_delayed_work_sync(&rdp_tx_reclaim_work);
+}
+
+/*
+ * With the block off, not before: the frames it held, which do not come back by themselves, and the tables of
+ * rdd_init(). The Runner writes one of them until it stands still. In place of rdd_exit(), which cannot be called
+ * twice and does not take a table that is not there; a start that failed may leave either.
+ */
+void rdp_tx_release(void)
 {
 	u32 i;
 
-	rdp_tm_ready = false;
-	cancel_delayed_work_sync(&rdp_tx_reclaim_work);
-	if (!g_cpu_tx_skb_pointers_reference_array)
-		return;
-	for (i = 0; i < g_cpu_tx_abs_packet_limit; i++) {
-		if (g_cpu_tx_skb_pointers_reference_array[i])
-			bdmf_sysb_free((bdmf_sysb)g_cpu_tx_skb_pointers_reference_array[i]);
-		g_cpu_tx_skb_pointers_reference_array[i] = NULL;
+	if (g_cpu_tx_skb_pointers_reference_array) {
+		for (i = 0; i < g_cpu_tx_abs_packet_limit; i++)
+			if (g_cpu_tx_skb_pointers_reference_array[i])
+				bdmf_sysb_free((bdmf_sysb)g_cpu_tx_skb_pointers_reference_array[i]);
+		bdmf_free(g_cpu_tx_skb_pointers_reference_array);
+		g_cpu_tx_skb_pointers_reference_array = NULL;
 	}
+	if (g_dhd_tx_cpu_usage_reference_array) {
+		bdmf_free(g_dhd_tx_cpu_usage_reference_array);
+		g_dhd_tx_cpu_usage_reference_array = NULL;
+	}
+	if (g_cpu_tx_data_pointers_reference_array) {
+		rdp_mm_aligned_free((void *)g_cpu_tx_data_pointers_reference_array,
+				    sizeof(rdd_phys_addr_t) * g_cpu_tx_abs_packet_limit);
+		g_cpu_tx_data_pointers_reference_array = NULL;
+	}
+	if (g_free_skb_indexes_fifo_table) {
+		rdp_mm_aligned_free((void *)g_free_skb_indexes_fifo_table, sizeof(uint16_t) * g_cpu_tx_abs_packet_limit);
+		g_free_skb_indexes_fifo_table = NULL;
+	}
+	g_cpu_tx_free_list_errors = 0;
+}
+
+/*
+ * The list of the frames the Runner is done with. It writes it itself, at a pointer in its SRAM: one outside of the
+ * list goes into other memory, and wrong entries never came up in normal use. Then it hands no frame back any more.
+ */
+bool rdp_tx_free_list_ok(void)
+{
+	u32 tail;
+
+	if (READ_ONCE(g_cpu_tx_free_list_errors) >= RDD_CPU_TX_FREE_LIST_ERRORS_MAX)
+		return false;
+	MREAD_32((u8 *)DEVICE_ADDRESS(RUNNER_COMMON_0_OFFSET) + FREE_SKB_INDEXES_DDR_FIFO_TAIL_ADDRESS, tail);
+	return tail - (u32)g_free_skb_indexes_fifo_table_physical_address < g_cpu_tx_abs_packet_limit * sizeof(uint16_t);
 }
 
 void rdp_tx_stats_show(struct seq_file *s)

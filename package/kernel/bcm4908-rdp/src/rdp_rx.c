@@ -272,14 +272,21 @@ void rdp_emac_speed(int speed, bool full)
 {
 	rdpa_emac_cfg_t cfg = {};
 
+	/* kept, also with the block off: rdp_emac_init() sets it after a restart */
 	rdp_emac_rate = speed == 2500 ? rdpa_emac_rate_2_5g : speed == 100 ? rdpa_emac_rate_100m :
 			speed == 10 ? rdpa_emac_rate_10m : rdpa_emac_rate_1g;
 	rdp_emac_full = full;
-	mac_hwapi_get_configuration(RDP_EMAC, &cfg);
-	cfg.rate = rdp_emac_rate;
-	cfg.full_duplex = full;
-	mac_hwapi_set_configuration(RDP_EMAC, &cfg);
-	mac_hwapi_set_rxtx_enable(RDP_EMAC, 1, 1);
+	if (rdp_hw_lock())
+		return;
+	/* a restart that failed half way: without the CPU rings its receiver stays off */
+	if (rdp_rx_ready) {
+		mac_hwapi_get_configuration(RDP_EMAC, &cfg);
+		cfg.rate = rdp_emac_rate;
+		cfg.full_duplex = full;
+		mac_hwapi_set_configuration(RDP_EMAC, &cfg);
+		mac_hwapi_set_rxtx_enable(RDP_EMAC, 1, 1);
+	}
+	rdp_hw_unlock();
 }
 
 /*
@@ -640,6 +647,18 @@ u32 rdp_emac_tx_frames(unsigned int way)
 		UNIMAC_READ32_MIB(RDP_EMAC, GTPKT, v);
 	else if (rdp_emac0_up)
 		UNIMAC_READ32_MIB(0, GTPKT, v);
+	return v;
+}
+
+/* pause frames from the other end: the EMAC keeps still for as long as they ask */
+u32 rdp_emac_pause_frames(unsigned int way)
+{
+	u32 v = 0;
+
+	if (way)
+		UNIMAC_READ32_MIB(RDP_EMAC, GRXPF, v);
+	else if (rdp_emac0_up)
+		UNIMAC_READ32_MIB(0, GRXPF, v);
 	return v;
 }
 

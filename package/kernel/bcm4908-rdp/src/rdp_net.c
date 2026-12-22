@@ -38,9 +38,17 @@ struct rdp_net {
 	int irq;
 	int speed, duplex, link;
 	bool napi_on, quiesced;
+	u64 tx_frames;		/* handed to the Runner, for the watchdog */
 };
 
 static struct rdp_net *rdp_net_self;
+
+u64 rdp_net_tx_frames(void)
+{
+	struct rdp_net *n = rdp_net_self;
+
+	return n ? READ_ONCE(n->tx_frames) : 0;
+}
 
 static irqreturn_t rdp_net_irq(int irq, void *data)
 {
@@ -110,14 +118,16 @@ static int rdp_net_open(struct net_device *ndev)
 {
 	struct rdp_net *n = netdev_priv(ndev);
 
-	if (n->quiesced)
-		return -EIO;
 	rdp_net_napi(n, true);
 	if (ndev->phydev)
 		phy_start(ndev->phydev);
-	else
+	else if (!n->quiesced)
 		netif_carrier_on(ndev);
-	netif_start_queue(ndev);
+	/* down after a restart that failed: refused now, nobody would open it again later. rdp_net_resume() does the rest */
+	if (n->quiesced)
+		netif_stop_queue(ndev);
+	else
+		netif_start_queue(ndev);
 	return 0;
 }
 
@@ -161,6 +171,7 @@ static netdev_tx_t rdp_net_xmit(struct sk_buff *skb, struct net_device *ndev)
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
 	}
+	WRITE_ONCE(n->tx_frames, n->tx_frames + 1);
 	ndev->stats.tx_packets++;
 	ndev->stats.tx_bytes += len;
 	return NETDEV_TX_OK;
@@ -188,9 +199,13 @@ void rdp_net_quiesce(void)
 {
 	struct rdp_net *n = rdp_net_self;
 
-	if (!n || !n->napi_on)
+	/* a restart that failed leaves it like this: a second napi_disable() would wait for good, with the RTNL held */
+	if (!n || n->quiesced)
 		return;
+	/* also when it is closed: opened with the block off it must wait */
 	n->quiesced = true;
+	if (!n->napi_on)
+		return;
 	netif_tx_disable(n->ndev);
 	if (!n->ndev->phydev)
 		netif_carrier_off(n->ndev);
@@ -202,16 +217,26 @@ void rdp_net_resume(void)
 {
 	struct rdp_net *n = rdp_net_self;
 
-	if (!n || !n->napi_on)
+	if (!n || !n->quiesced)
 		return;
 	n->quiesced = false;
-	napi_enable(&n->napi);
-	rdd_interrupt_clear(RDP_NET_INT, RDP_NET_SUB);
-	rdd_interrupt_unmask(RDP_NET_INT, RDP_NET_SUB);
-	napi_schedule(&n->napi);
-	if (!n->ndev->phydev)
-		netif_carrier_on(n->ndev);
-	netif_wake_queue(n->ndev);
+	if (n->napi_on) {
+		napi_enable(&n->napi);
+		rdd_interrupt_clear(RDP_NET_INT, RDP_NET_SUB);
+		rdd_interrupt_unmask(RDP_NET_INT, RDP_NET_SUB);
+		napi_schedule(&n->napi);
+	} else if (netif_running(n->ndev)) {
+		/* opened after a restart that failed */
+		rdp_net_napi(n, true);
+	}
+	if (netif_running(n->ndev)) {
+		if (!n->ndev->phydev)
+			netif_carrier_on(n->ndev);
+		netif_wake_queue(n->ndev);
+	} else if (!READ_ONCE(rdp_lan_conduit)) {
+		/* closed after a restart that failed */
+		rdp_net_napi(n, false);
+	}
 }
 
 /* the PHY of the WAN socket behind the SerDes, when the device tree names one */
@@ -225,10 +250,8 @@ static void rdp_net_adjust_link(struct net_device *ndev)
 	n->link = phy->link;
 	n->speed = phy->speed;
 	n->duplex = phy->duplex;
-	if (phy->link && !rdp_hw_lock()) {
+	if (phy->link)
 		rdp_emac_speed(phy->speed, phy->duplex == DUPLEX_FULL);
-		rdp_hw_unlock();
-	}
 	phy_print_status(phy);
 }
 

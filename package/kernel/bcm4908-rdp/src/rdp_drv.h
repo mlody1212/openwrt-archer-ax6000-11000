@@ -102,12 +102,18 @@ void rdp_hw_unlock(void);
 void rdp_fc_test_forget(void);
 void rdp_traffic_read(u32 *in, u32 *dropped, u64 *out);
 u32 rdp_emac_tx_frames(unsigned int way);
+u32 rdp_emac_pause_frames(unsigned int way);
 u64 rdp_lan_tx_frames(void);
+u64 rdp_net_tx_frames(void);
+bool rdp_tx_free_list_ok(void);
+bool rdp_wd_active(void);
+void rdp_tx_release(void);
 /* Wi-Fi through the Runner: only with the interface of brcmfmac to it in the kernel (Kbuild sets RDP_WIFI) */
 #ifdef RDP_WIFI
 int rdp_dhd_start(unsigned int radio);
 bool rdp_dhd_ready(unsigned int radio);
 void rdp_dhd_quiesce(void);
+void rdp_dhd_release(void);
 void rdp_dhd_resume(void);
 void rdp_dhd_hold(bool hold);
 bool rdp_dhd_stalled(unsigned int ticks);
@@ -118,6 +124,7 @@ void rdp_dhd_show(struct seq_file *s);
 static inline int rdp_dhd_start(unsigned int radio) { return -EOPNOTSUPP; }
 static inline bool rdp_dhd_ready(unsigned int radio) { return false; }
 static inline void rdp_dhd_quiesce(void) {}
+static inline void rdp_dhd_release(void) {}
 static inline void rdp_dhd_resume(void) {}
 static inline void rdp_dhd_hold(bool hold) {}
 static inline bool rdp_dhd_stalled(unsigned int ticks) { return false; }

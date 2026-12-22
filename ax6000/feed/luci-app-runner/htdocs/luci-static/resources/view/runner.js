@@ -22,7 +22,8 @@ var REASONS = [
 	[ 0x08, _('a core ran without frames') ],
 	[ 0x10, _('frame buffers ran out') ],
 	[ 0x20, _('frames of the CPU went nowhere') ],
-	[ 0x40, _('the TX completions of a radio stopped') ]
+	[ 0x40, _('the TX completions of a radio stopped') ],
+	[ 0x80, _('the last restart had failed') ]
 ];
 
 function readState() {

@@ -1,12 +1,42 @@
 --- a/rdd_cpu.h
 +++ b/rdd_cpu.h
-@@ -881,6 +881,14 @@
+@@ -832,6 +832,10 @@
+     }
+ }
+ 
++/* wrong entries in the list of sent frames since the start (rdp_tx.c). A few, and it is left alone: the watchdog restarts the Runner */
++extern uint32_t g_cpu_tx_free_list_errors;
++#define RDD_CPU_TX_FREE_LIST_ERRORS_MAX 4
++
+ static inline BL_LILAC_RDD_ERROR_DTE f_rdd_release_free_skb ( uint32_t max_pending_free_indexes )
+ {
+ #if !(defined(FIRMWARE_INIT) || defined(BDMF_SYSTEM_SIM)) /* DSL changed expression */
+@@ -864,7 +868,16 @@
+         tx_skb_free_indexes_tail_address = (tx_skb_free_indexes_tail_address -
+                                             g_free_skb_indexes_fifo_table_physical_address) >> 1;
+ 
+-        while ( g_cpu_tx_skb_free_indexes_release_ptr != tx_skb_free_indexes_tail_address )
++        /* it comes from the Runner: past the end of the list the loop would never get there, with interrupts off */
++        if (unlikely(tx_skb_free_indexes_tail_address >= g_cpu_tx_abs_packet_limit))
++        {
++            g_cpu_tx_free_list_errors++;
++            printk_ratelimited("ERR !! RDD FREE: f_rdd_release_free_skb() : the list ends at %u, out of range\n", tx_skb_free_indexes_tail_address);
++            return ( BL_LILAC_RDD_OK );
++        }
++
++        while ( g_cpu_tx_skb_free_indexes_release_ptr != tx_skb_free_indexes_tail_address &&
++                likely( g_cpu_tx_free_list_errors < RDD_CPU_TX_FREE_LIST_ERRORS_MAX ) )
+         {
+             uint32_t release_ptr_index;
+             uint16_t free_index;
+@@ -881,6 +894,15 @@
  
              free_index = (uint16_t)swap2bytes(free_indexes_array[release_ptr_index]) & ~LILAC_RDD_CPU_TX_SKB_INDEX_OWNERSHIP_BIT_MASK;
  
 +            /* it comes from the Runner: past the end of the array is a pointer to anything */
 +            if (unlikely(free_index >= g_cpu_tx_abs_packet_limit))
 +            {
++                g_cpu_tx_free_list_errors++;
 +                printk_ratelimited("ERR !! RDD FREE: f_rdd_release_free_skb() : free_index %u out of range\n", free_index);
 +                g_cpu_tx_skb_free_indexes_release_ptr = ( g_cpu_tx_skb_free_indexes_release_ptr + 1 ) % g_cpu_tx_abs_packet_limit;
 +                continue;
@@ -15,3 +45,13 @@
  #if defined(CC_RDD_CPU_SPDSVC_DEBUG)
              if( ( bdmf_sysb )g_cpu_tx_skb_pointers_reference_array[ free_index ] == g_spdsvc_setup_sysb_ptr )
              {
+@@ -905,7 +927,8 @@
+             }
+             else
+             {
+-                printk("ERR !! RDD FREE: f_rdd_release_free_skb() : Duplicate free_index %u\n", free_index );
++                g_cpu_tx_free_list_errors++;
++                printk_ratelimited("ERR !! RDD FREE: f_rdd_release_free_skb() : Duplicate free_index %u\n", free_index );
+             }
+ 
+             g_cpu_tx_skb_free_indexes_release_ptr = ( g_cpu_tx_skb_free_indexes_release_ptr + 1 ) % g_cpu_tx_abs_packet_limit;
