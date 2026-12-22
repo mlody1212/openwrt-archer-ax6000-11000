@@ -41,7 +41,7 @@
 config_load ax6000-dfs-skaner
 config_get INTERVAL main interval 1800
 config_get INTERVAL_RADAR main interval_radar 300
-config_get BEFORE main before_min 30
+config_get BEFORE main before_min 100
 config_get AFTER main after_min 60
 config_get IFACE main iface ''
 config_get RETRY main interval_retry 20
@@ -137,17 +137,22 @@ ring_add() {	# <file>: append a scan, keep RING_S seconds
 }
 
 # ---------- the report --------------------------------------------------------
-# A network "shares the radar" when the 20 MHz channels it occupied in the last
-# scan before the radar include a DFS channel (52-64, 100-144) that our access
-# point occupied then. After the radar it "left" when a scan shows it with no
-# such channel, "not seen" when it is missing from two scans in a row, and
-# "came back" when it occupies one of them again.
+# A network "shares the radar" when the 20 MHz channels it occupied before the
+# radar include a DFS channel (52-64, 100-144) that our access point occupied
+# then. What counts is where it is heard afterwards. After a radar nobody may use
+# those channels for 30 minutes, so a network heard on them in that time "stayed",
+# and that speaks against a real radar. One heard only elsewhere "left". One that
+# is not heard again says nothing: weak networks drop out of a scan all the time.
+# The first seconds do not count, as leaving takes up to 10 s. A radar in the
+# background CAC (zero-wait DFS) comes before our access point is on the channels:
+# then they are the DFS ones of the 160 MHz block it wants.
 raport() {	# <case directory>
-	local d="$1" t0
+	local d="$1" t0 cac=0
+	grep -q '^trigger: .*background CAC' "$d/zdarzenie.txt" && cac=1
 	t0=$(sed -n 's/^radar: .*(epoch \([0-9]*\)).*/\1/p' "$d/zdarzenie.txt" | head -n 1)
 	[ -n "$t0" ] || { echo "no epoch in $d/zdarzenie.txt" >&2; return 1; }
-	cat "$d/przed.csv" "$d/po.csv" | awk -F';' -v t0="$t0" \
-		-v refused="$(wc -l < "$d/odrzucone.txt" 2>/dev/null || echo 0)" \
+	cat "$d/przed.csv" "$d/po.csv" | awk -F';' -v t0="$t0" -v cac="$cac" \
+		-v refused="$(cat "$d/odrzucone.txt" 2>/dev/null | wc -l)" \
 		-v why="$(tail -n 1 "$d/odrzucone.txt" 2>/dev/null | cut -d';' -f3)" '
 	function dfs(c) { return (c >= 52 && c <= 64) || (c >= 100 && c <= 144) }
 	function chans(lo, hi,   c, s) { s = ""; for (c = lo; c <= hi; c += 4) s = s " " c; return s }
@@ -169,10 +174,11 @@ raport() {	# <case directory>
 	END {
 		if (slo == "") { print "no SELF line before the radar: unknown channels"; exit 1 }
 		for (c = slo; c <= shi; c += 4) if (dfs(c)) hot[c] = 1
+		if (cac) { b0 = (slo < 100) ? 36 : 100; for (c = b0; c <= b0 + 28; c += 4) if (dfs(c)) hot[c] = 1 }
 		hl = ""; for (c in hot) hl = hl " " c
 		printf "Radar: %s\n", strftime("%Y-%m-%d %H:%M:%S", t0)
 		printf "Our access point before: channel %d, %d MHz, channels%s\n", sch, sw, chans(slo, shi)
-		printf "DFS channels it occupied (where the radar was):%s\n", hl
+		printf "DFS channels %s (where the radar was):%s\n", cac ? "it checked in the background" : "it occupied", hl
 		for (i = 1; i <= ns; i++) {
 			split(self[i], a, ";")
 			if (i == 1 || a[2] != pc || a[3] != pw)
@@ -182,7 +188,7 @@ raport() {	# <case directory>
 		printf "Scans after the radar: %d\n", nsc
 		if (refused) printf "Scans refused after the radar: %d (%s)\n", refused, why
 		printf "\n"
-		n_sh = n_left = n_other = n_moved_other = 0
+		n_sh = n_left = n_stay = n_gone = n_other = n_moved_other = 0
 		for (b in last) {
 			split(last[b], L, ";")
 			if (!shares(L[9], L[10])) {
@@ -197,24 +203,27 @@ raport() {	# <case directory>
 			}
 			n_sh++
 			line = sprintf("%-17s %-24s ch %d/%d %s dBm:", b, substr(name[b], 1, 24), L[6], L[7], L[11])
-			state = "stayed"; miss = 0; out = ""; back = ""
+			stay = away = back = ""
 			for (k = 1; k <= nsc; k++) {
 				e = scans[k]
-				if (!((b, e) in at)) { if (++miss == 2 && out == "") out = "not seen " mins(scans[k - 1]); continue }
-				miss = 0
+				if (!((b, e) in at) || e - t0 < 15) continue
 				split(at[b, e], A, ";")
-				if (shares(A[1], A[2])) { if (out != "" && back == "") back = "came back " mins(e) " (ch " A[3] "/" A[4] ")" }
-				else if (out == "" || out ~ /^not seen/) { out = "left " mins(e) " to ch " A[3] "/" A[4]; back = "" }
+				if (!shares(A[1], A[2])) { if (away == "") away = "left, heard " mins(e) " on ch " A[3] "/" A[4] }
+				else if (e - t0 <= 1800) { if (stay == "") stay = "stayed, heard " mins(e) " on ch " A[3] "/" A[4] }
+				else if (back == "") back = "back " mins(e) " on ch " A[3] "/" A[4]
 			}
-			if (out != "") { n_left++; state = out (back != "" ? ", " back : "") }
+			if (stay != "") { n_stay++; state = stay }
+			else if (away != "") { n_left++; state = away (back != "" ? ", " back : "") }
+			else { n_gone++; state = "not heard again within 30 min" (back != "" ? ", " back : "") }
 			printf "  %s %s\n", line, state
 		}
-		printf "\nNetworks on the radar channels before it: %d, of them left: %d\n", n_sh, n_left
+		printf "\nNetworks on the radar channels before it: %d, left: %d, stayed: %d, not heard again: %d\n", n_sh, n_left, n_stay, n_gone
 		printf "Networks elsewhere: %d, of them changed channel (control): %d\n", n_other, n_moved_other
 		if (n_sh == 0) v = "no neighbour shared the channels: nothing to compare with"
-		else if (n_left == 0) v = "nobody else left: most likely a false detection by our router (or a weak radar only we heard)"
-		else if (n_left * 2 >= n_sh) v = "most neighbours on those channels left too: a real radar"
-		else v = "some neighbours left: a radar is likely, check the times"
+		else if (n_left + n_stay == 0) v = "the neighbours on those channels were not heard again: cannot tell"
+		else if (n_stay == 0) v = "the neighbours on those channels left too: a real radar"
+		else if (n_left == 0) v = "the neighbours stayed on those channels: most likely a false detection by our router (or a weak radar only we heard)"
+		else v = "some neighbours left and some stayed: cannot tell for sure, see the report"
 		printf "Verdict: %s\n", v
 	}' > "$d/raport.txt"
 }
@@ -223,8 +232,9 @@ raport() {	# <case directory>
 case_open() {	# <the log line that triggered it>
 	local e t d
 	e=$(ep); t=$(date '+%Y%m%d-%H%M%S')
-	if [ -s "$STATE/case" ]; then	# another trigger within the hour: note it, extend
-		read -r d < "$STATE/case"
+	d=
+	[ -s "$STATE/case" ] && read -r d < "$STATE/case"
+	if [ -n "$d" ] && [ -d "$d" ]; then	# another trigger within the hour: note it, extend
 		echo "$(now) another trigger: $1" >> "$d/zdarzenie.txt"
 		echo $(( e + AFTER * 60 )) > "$STATE/until"
 		return
@@ -246,6 +256,19 @@ case_open() {	# <the log line that triggered it>
 	log "radar: case $d"
 }
 
+# The result for the log, where the long-run logger (ax6000-rejestrator) takes
+# every line with a radar as an event. The networks get numbers here: their names
+# and addresses stay in the report on the stick.
+log_result() {	# <case directory>
+	log "radar verdict: $(sed -n 's/^Verdict: //p' "$1/raport.txt")"
+	log "radar verdict: $(sed -n 's/^Networks on the radar channels before it: /on its channels before: /p; s/^Networks elsewhere: /elsewhere: /p' "$1/raport.txt" | tr '\n' ' ')"
+	awk '/^  ([0-9a-f][0-9a-f]:)+[0-9a-f][0-9a-f] .* dBm: / {
+		if (++n > 8) next
+		match($0, / ch [0-9]+\/[0-9]+ -?[0-9.]+ dBm: /)
+		print "radar neighbour " n ":" substr($0, RSTART)
+	}' "$1/raport.txt" | while read -r l; do log "$l"; done
+}
+
 kill_tree() {	# <pid>: the process and all its descendants
 	local c
 	for c in $(awk '{ l = $0; sub(/^[0-9]+ \(.*\) /, "", l); split(l, a, " "); print $1, a[2] }' \
@@ -255,14 +278,19 @@ kill_tree() {	# <pid>: the process and all its descendants
 	kill -TERM "$1" 2>/dev/null
 }
 
+# logread takes a basic regular expression, where "|" is a plain character: up to
+# 1.2.1 the pattern was "DFS: radar on|DFS-RADAR-DETECTED", so no radar ever opened
+# a case. Hence one word for logread, and the choice here.
 watch_log() {	# logread on its own with its PID on record, read through a FIFO
 	while :; do
 		rm -f "$STATE/log.fifo"
 		mkfifo "$STATE/log.fifo" || { sleep 2; continue; }
-		logread -f -e 'DFS: radar on|DFS-RADAR-DETECTED' > "$STATE/log.fifo" 2>/dev/null &
+		logread -f -e '[rR][aA][dD][aA][rR]' > "$STATE/log.fifo" 2>/dev/null &
 		echo $! > "$STATE/logread.pid"
 		while read -r line; do
-			case_open "$line"
+			case "$line" in
+			*"DFS: radar on"*|*"DFS: radar during"*|*DFS-RADAR-DETECTED*) case_open "$line" ;;
+			esac
 		done < "$STATE/log.fifo"
 		sleep 2
 	done
@@ -278,7 +306,7 @@ cleanup() {
 }
 
 run() {
-	local ap tmp d until iv i why refused=0
+	local ap tmp d until iv i why refused=0 empty=0
 	trap cleanup TERM INT
 	watch_log & WATCH=$!
 	while :; do
@@ -287,7 +315,18 @@ run() {
 		tmp="$STATE/scan.tmp"
 		self_line "$ap" > "$tmp"
 		why=$(dfs_busy "$ap") || why=
-		if [ -z "$why" ] && scan_lines "$ap" >> "$tmp"; then
+		if [ -z "$why" ] && ! scan_lines "$ap" >> "$tmp"; then
+			why=$(refused_why "$ap")
+			why=${why:-no reason given}
+		fi
+		# right after the start of an access point a scan may end at once with no
+		# network at all: try again, but not for ever, there may be none
+		if [ -z "$why" ] && [ "$(wc -l < "$tmp")" -le 1 ] && [ "$empty" -lt 3 ]; then
+			empty=$((empty + 1))
+			why="no network found"
+		fi
+		if [ -z "$why" ]; then
+			empty=0
 			[ "$refused" -gt 0 ] && log "scans work again after $refused refused"
 			refused=0
 			ring_add "$tmp"
@@ -295,7 +334,6 @@ run() {
 			iv=$INTERVAL
 			[ -s "$STATE/case" ] && iv=$INTERVAL_RADAR
 		else
-			[ -n "$why" ] || why=$(refused_why "$ap")
 			refused=$((refused + 1))
 			[ "$refused" = 1 ] && log "scan refused: $why; trying again every $RETRY s"
 			[ -s "$STATE/case" ] && { read -r d < "$STATE/case"; echo "$(now);$(ep);$why" >> "$d/odrzucone.txt"; }
@@ -305,7 +343,7 @@ run() {
 			read -r d < "$STATE/case"
 			read -r until < "$STATE/until"
 			if [ "$(ep)" -ge "$until" ]; then
-				raport "$d"
+				raport "$d" && log_result "$d"
 				rm -f "$STATE/case" "$STATE/until"
 				log "radar report: $d/raport.txt"
 			fi

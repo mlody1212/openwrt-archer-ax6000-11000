@@ -12,5 +12,9 @@ fi
 if [ "$(uci -q get ax6000-dfs-skaner.main.interval_radar)" = 60 ]; then
 	uci set ax6000-dfs-skaner.main.interval_radar=300
 fi
+# 1.3.0 keeps three scans from before a radar instead of one
+if [ "$(uci -q get ax6000-dfs-skaner.main.before_min)" = 30 ]; then
+	uci set ax6000-dfs-skaner.main.before_min=100
+fi
 uci commit ax6000-dfs-skaner
 exit 0
