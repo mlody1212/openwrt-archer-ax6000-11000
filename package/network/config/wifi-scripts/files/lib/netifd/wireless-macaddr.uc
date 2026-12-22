@@ -354,16 +354,44 @@ function macaddr_holder(ctx, macaddr)
 	return null;
 }
 
+// A mask over a few low bits (brcmfmac on the BCM43684: 0x07) keeps all the
+// BSSes of a phy in one small block of addresses, and phys whose main addresses
+// are next to each other share it. Returns the highest id within the block.
+function macaddr_block_ids(info, options)
+{
+	let mask = match(info.mask, /^00:00:00:00:00:([0-9a-f]{2})$/);
+	mask = mask ? hex(mask[1]) : 0;
+	if (!mask || mask >= MACADDR_IDS || (mask & (mask + 1)) || options.mbssid > 0)
+		return null;
+
+	return mask;
+}
+
+function macaddr_foreign(phy, macaddr)
+{
+	for (let key, entry in entries)
+		if (entry.phy != phy && entry.macaddr == macaddr)
+			return true;
+
+	return false;
+}
+
 function macaddr_next(ctx, info, radio, options)
 {
-	for (let pass = 0; pass < 2; pass++) {
-		let pass_ctx = { ...ctx, yield: pass > 0 };
+	let block_ids = macaddr_block_ids(info, options);
 
-		for (let id = 0; id < MACADDR_IDS; id++) {
+	// With such a block, first the addresses that no other phy holds, and the
+	// others only when these run out.
+	for (let pass = block_ids ? 0 : 2; pass < 4; pass++) {
+		let pass_ctx = { ...ctx, yield: !!(pass & 1) };
+
+		for (let id = 0; id <= (block_ids ?? MACADDR_IDS - 1); id++) {
 			let addr = macaddr_generate(ctx.phy, info, radio, options, id);
 			if (!addr)
 				break;
 
+			if (pass < 2 && macaddr_foreign(ctx.phy, addr))
+				continue;
 			if (!macaddr_holder(pass_ctx, addr))
 				return addr;
 		}

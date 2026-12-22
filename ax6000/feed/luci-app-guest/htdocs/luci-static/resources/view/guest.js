@@ -20,11 +20,12 @@
    BSSes of one radio through an address mask over the low bits, so a guest
    BSSID outside the main AP's block of eight addresses gets beacons out but
    drops everything clients send to it (2026-09-27: authentication timed out).
-   The page takes the main AP's address with bit 0 of the last octet flipped,
-   like /usr/sbin/ax6000-guest does. */
+   wifi-scripts takes the address from that block by itself, one that no other
+   radio uses. Up to 1.0.1 the page wrote the main AP's address with bit 0 of
+   the last octet flipped, which could be the main address of another radio;
+   saving the page now removes such an address. */
 
 var BANDS = [ '2g', '5g' ];
-var BAND_NAME = { '2g': '2.4 GHz', '5g': '5 GHz' };
 
 function radioOf(band) {
 	var radio = null;
@@ -47,7 +48,8 @@ function mainMac(radio) {
 	return mac;
 }
 
-function guestMac(radio) {
+/* the address that this page wrote up to 1.0.1 */
+function oldGuestMac(radio) {
 	var mac = mainMac(radio), p;
 
 	if (!mac)
@@ -78,14 +80,12 @@ return view.extend({
 	},
 
 	render: function(data) {
-		var status = data[4], g = {}, on = [], any, cfg, m, s, o, warn = [];
+		var status = data[4], g = {}, on = [], any, cfg, m, s, o;
 
 		BANDS.forEach(function(b) {
 			g[b] = uci.get('wireless', 'guest_' + b);
 			if (g[b] && g[b].disabled != '1')
 				on.push(b);
-			if (radioOf(b) && !mainMac(radioOf(b)))
-				warn.push(BAND_NAME[b]);
 		});
 		any = g['2g'] || g['5g'];
 
@@ -139,13 +139,6 @@ return view.extend({
 		o.depends('enabled', '1');
 
 		return m.render().then(function(node) {
-			if (warn.length)
-				node.appendChild(E('div', { 'class': 'cbi-section' }, E('p', { 'class': 'alert-message warning' },
-					_('The main network on %s has no fixed MAC address, so the guest BSSID cannot ' +
-					  'be put in its address block and the guest network may not accept clients ' +
-					  'there. Set a MAC address on the main network (Wireless, Advanced settings).')
-						.format(warn.join(', ')))));
-
 			node.appendChild(E('div', { 'class': 'cbi-section' }, [
 				E('h3', _('Status')),
 				E('p', _('Running guest networks, connected guests, and whether a guest device ' +
@@ -190,7 +183,7 @@ return view.extend({
 			}
 
 			BANDS.forEach(function(b) {
-				var sec = 'guest_' + b, radio = radioOf(b), mac;
+				var sec = 'guest_' + b, radio = radioOf(b);
 
 				if (!enabled || want.indexOf(b) < 0 || !radio) {
 					if (uci.get('wireless', sec))
@@ -210,9 +203,8 @@ return view.extend({
 					uci.unset('wireless', sec, 'key');
 				else
 					uci.set('wireless', sec, 'key', get('key'));
-				mac = guestMac(radio);
-				if (mac)
-					uci.set('wireless', sec, 'macaddr', mac);
+				if (String(uci.get('wireless', sec, 'macaddr') || '').toLowerCase() == oldGuestMac(radio))
+					uci.unset('wireless', sec, 'macaddr');
 				uci.set('wireless', sec, 'disabled', '0');
 			});
 

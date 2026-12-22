@@ -26,14 +26,14 @@ radio_of() {	# <2g|5g>
 		sed -n "s/^wireless\.\([^.]*\)\.band='$1'$/\1/p" | head -n 1
 }
 
-# BSSID for the guest BSS: the radio's main AP address with bit 0 of the last
-# octet flipped. The Broadcom MAC recognises the BSSes of one radio through an
-# address mask over the low bits, so every BSS must share the main one's block of
-# eight addresses. Out of it, beacons still go out but the chip drops what
-# clients send to the guest BSSID: on 2026-09-27 a guest at ...:ae next to a main
-# AP pinned to ...:b0 answered no authentication at all. Stock TP-Link keeps all
-# BSSes of a radio in one such block too.
-guest_mac() {
+# The BSSID that this script wrote until 2026-12-22: the radio's main AP address
+# with bit 0 of the last octet flipped. The Broadcom MAC recognises the BSSes of
+# one radio through an address mask over the low bits, so every BSS must share the
+# main one's block of eight addresses; out of it, beacons still go out but the chip
+# drops what clients send. wifi-scripts now takes an address from that block by
+# itself, one that no other radio uses - the flipped bit could give the main
+# address of another radio.
+old_guest_mac() {
 	local radio="$1" ap main last
 
 	for ap in $(uci -q show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do
@@ -44,7 +44,7 @@ guest_mac() {
 	done
 	[ -n "$main" ] || return 1
 	last=$(( 0x${main##*:} ^ 1 ))
-	printf '%s:%02x\n' "${main%:*}" "$last"
+	printf '%s:%02x\n' "${main%:*}" "$last" | tr A-F a-f
 }
 
 # the guest wifi-iface on one band
@@ -53,8 +53,8 @@ setup_band() {
 
 	radio=$(radio_of "$band")
 	[ -n "$radio" ] || { echo "no $band radio in /etc/config/wireless" >&2; return 1; }
-	mac=$(guest_mac "$radio") ||
-		{ echo "the main AP on $radio has no macaddr to derive the guest BSSID from" >&2; return 1; }
+	mac=$(uci -q get "wireless.$sec.macaddr" | tr A-F a-f)
+	[ -n "$mac" ] && [ "$mac" = "$(old_guest_mac "$radio")" ] && uci -q delete "wireless.$sec.macaddr"
 
 	uci -q batch <<-EOF
 		set wireless.$sec=wifi-iface
@@ -63,7 +63,6 @@ setup_band() {
 		set wireless.$sec.network='guest'
 		set wireless.$sec.ssid='$ssid'
 		set wireless.$sec.isolate='1'
-		set wireless.$sec.macaddr='$mac'
 		set wireless.$sec.disabled='0'
 	EOF
 	if [ -n "$key" ]; then
@@ -73,7 +72,7 @@ setup_band() {
 		uci -q set "wireless.$sec.encryption=none"
 		uci -q delete "wireless.$sec.key"
 	fi
-	echo "  $band: $radio, BSSID $mac"
+	echo "  $band: $radio"
 }
 
 setup() {

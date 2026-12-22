@@ -15,7 +15,7 @@ PKG_LICENSE:=Apache-2.0
 PKG_MAINTAINER:=mlody1212 <kudzo51@gmail.com>
 
 # Explicit version for the package manager (see luci-app-buttons).
-PKG_VERSION:=1.0.1
+PKG_VERSION:=1.0.2
 PKG_RELEASE:=1
 
 include $(TOPDIR)/feeds/luci/luci.mk
