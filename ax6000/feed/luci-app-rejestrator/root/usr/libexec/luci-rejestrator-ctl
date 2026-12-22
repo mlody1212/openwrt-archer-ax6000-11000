@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
 # SPDX-License-Identifier: Apache-2.0
 # Actions of the LuCI page of the long-run logger (ax6000-rejestrator, task #107).
-# usage: luci-rejestrator-ctl start | stop | restart | eject | share | unshare
+# usage: luci-rejestrator-ctl start | stop | restart | eject | share | unshare | dnslog on|off
 #   eject    stops the logger (its STOP record lands on the stick), unmounts the stick it writes to
 #            and starts the logger again; it writes to RAM until a stick is mounted again
 #            (plugging one in mounts it by itself, see /etc/uci-defaults/82_rejestrator_usb)
@@ -11,6 +11,7 @@
 #            archives (.tar.gz, this directory / all days) packed while they download, so they
 #            are always current and take no space; then the server and its files are gone
 #   unshare  ends the sharing before the 5 minutes are over
+#   dnslog   dnsmasq logs every DNS query (on) or not (off): its logqueries, then a restart of dnsmasq
 
 # rpcd runs this with umask 077; the shared files have to be readable by others or uhttpd answers 403
 umask 022
@@ -157,8 +158,19 @@ unshare)
 	share_stop
 	echo "Sharing ended."
 	;;
+dnslog)
+	case "$2" in
+	on) v=1 ;;
+	off) v=0 ;;
+	*) echo "usage: $0 dnslog on|off" >&2; exit 1 ;;
+	esac
+	uci -q set dhcp.@dnsmasq[0].logqueries="$v"
+	uci -q commit dhcp
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+	[ "$v" = 1 ] && echo "dnsmasq logs DNS queries." || echo "dnsmasq does not log DNS queries."
+	;;
 *)
-	echo "usage: $0 start | stop | restart | eject | share | unshare" >&2
+	echo "usage: $0 start | stop | restart | eject | share | unshare | dnslog on|off" >&2
 	exit 1
 	;;
 esac

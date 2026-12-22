@@ -7,7 +7,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=ax6000-rejestrator
-PKG_VERSION:=2.0.3
+PKG_VERSION:=2.0.7
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 PKG_MAINTAINER:=mlody1212 <kudzo51@gmail.com>
@@ -45,6 +45,7 @@ define Package/ax6000-rejestrator/install
 	$(INSTALL_CONF) ./files/ax6000-rejestrator.config $(1)/etc/config/ax6000-rejestrator
 	$(INSTALL_DATA) ./files/90-ax6000-rejestrator.ntp $(1)/etc/hotplug.d/ntp/90-ax6000-rejestrator
 	$(INSTALL_DATA) ./files/82_rejestrator_usb $(1)/etc/uci-defaults/82_rejestrator_usb
+	$(INSTALL_DATA) ./files/83_rejestrator_runner $(1)/etc/uci-defaults/83_rejestrator_runner
 endef
 
 # the running logger is replaced only by a restart (procd keeps an instance whose command line did not change)

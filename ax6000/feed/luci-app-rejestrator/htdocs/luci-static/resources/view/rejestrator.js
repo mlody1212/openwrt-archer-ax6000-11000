@@ -70,7 +70,7 @@ function fmtMB(mb) {
 function row(label, value) {
 	return E('tr', { 'class': 'tr' }, [
 		E('td', { 'class': 'td left', 'width': '30%' }, [ label ]),
-		E('td', { 'class': 'td left' }, Array.isArray(value) ? value : [ value ])
+		E('td', { 'class': 'td left', 'style': 'overflow-wrap:anywhere' }, Array.isArray(value) ? value : [ value ])
 	]);
 }
 
@@ -128,8 +128,9 @@ function renderStatus(st) {
 		: [ colored('#e80', _('RAM only')), ' — ', E('code', {}, [ st.dir || '—' ]), E('br'),
 			E('small', {}, [ _('Without a USB stick the files are kept small and are lost on reboot.') ]) ];
 
+	// the elements have no space between them: without the flex box the whole row is one line
 	var files = (st.files || []).map(function(f) {
-		return E('span', { 'style': 'margin-right:1.5em;white-space:nowrap' }, [
+		return E('span', { 'style': 'white-space:nowrap' }, [
 			E('code', {}, [ f.name ]), ' ', '%1024.1mB'.format(f.size)
 		]);
 	});
@@ -147,7 +148,7 @@ function renderStatus(st) {
 			: _('not synchronised yet: one directory per session')),
 		row(_('Session'), session),
 		row(_('Load now'), st.load_now ? E('code', { 'style': 'white-space:normal' }, [ st.load_now ]) : '—'),
-		row(_('Files'), files.length ? files : '—')
+		row(_('Files'), files.length ? E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:.2em 1.5em' }, files) : '—')
 	]);
 }
 
@@ -308,8 +309,8 @@ return view.extend({
 			E('span', { 'class': 'cbi-value-description' }, [ _('refreshed every 5 s') ])
 		]);
 
-		var legend = E('div', { 'style': 'margin-top:.4em;font-size:90%' }, CATEGORIES.map(function(c) {
-			return E('span', { 'style': 'margin-right:1.2em;white-space:nowrap' }, [
+		var legend = E('div', { 'style': 'margin-top:.4em;font-size:90%;display:flex;flex-wrap:wrap;gap:.2em 1.2em' }, CATEGORIES.map(function(c) {
+			return E('span', { 'style': 'white-space:nowrap' }, [
 				E('span', { 'style': 'color:' + c[1] + ';font-family:monospace' }, [ '[' + c[0] + ']' ]), ' ', c[2]
 			]);
 		}));
@@ -374,6 +375,11 @@ return view.extend({
 		o.default = '1';
 		o.rmempty = false;
 
+		o = s.option(form.Flag, 'dns_queries', _('Keep DNS queries'),
+			_('When dnsmasq logs every query (Network → DHCP and DNS), each site a device asks for would go to system.log. Off: those lines are left out.'));
+		o.default = '0';
+		o.rmempty = false;
+
 		o = s.option(form.Value, 'weak_dbm', _('Weak WiFi signal (dBm)'),
 			_('A client below this counts as weak in load.csv.'));
 		o.datatype = 'range(-100,-40)';
@@ -385,6 +391,36 @@ return view.extend({
 			return (value === '' || /^[A-Za-z0-9._-]+$/.test(value))
 				? true : _('Letters, digits, ".", "_" and "-" only');
 		};
+
+		if (st.runner) {
+			s = m.section(form.NamedSection, 'runner', 'runner', _('Guard of the Runner'),
+				_('Counts the memory taken since the start of the router and says who has it.'));
+
+			o = s.option(form.Value, 'mem_warn_mb', _('Report at (MB)'),
+				_('Writes who has the memory to the events and to a pamiec-*.txt file.'));
+			o.datatype = 'range(1,1024)';
+			o.placeholder = '256';
+
+			o = s.option(form.Value, 'mem_limit_mb', _('Limit (MB)'),
+				_('Gives back the caches, and resets the Runner if it holds the frames.'));
+			o.datatype = 'range(1,1024)';
+			o.placeholder = '512';
+
+			o = s.option(form.Flag, 'mem_reset', _('Reset the Runner at the limit'),
+				_('A break of about one second. Connections survive it.'));
+			o.default = '1';
+			o.rmempty = false;
+
+			o = s.option(form.Flag, 'mem_reboot', _('Restart the router at the limit'),
+				_('Off by default: the router stays up and the report stays.'));
+			o.default = '0';
+			o.rmempty = false;
+
+			o = s.option(form.Value, 'watchdog', _('Check of the Runner (s)'),
+				_('How often to check that the Runner still runs, with a reset if it stopped. 0 turns the checks off.'));
+			o.datatype = 'range(0,3600)';
+			o.placeholder = '1';
+		}
 
 		return m.render().then(function(formEl) {
 			return E('div', {}, [

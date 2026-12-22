@@ -7,7 +7,22 @@
 			"path": "rejestrator"
 		},
 		"depends": {
-			"acl": [ "luci-app-rejestrator" ]
+			"acl": [
+				"luci-app-rejestrator"
+			]
+		}
+	},
+	"admin/status/logs/private": {
+		"title": "System Log without addresses",
+		"order": 3,
+		"action": {
+			"type": "view",
+			"path": "rejestrator/syslog"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-rejestrator"
+			]
 		}
 	}
 }

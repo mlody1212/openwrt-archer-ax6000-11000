@@ -2,12 +2,14 @@
 # SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
 # SPDX-License-Identifier: Apache-2.0
 # Read-only data for the LuCI page of the long-run logger (ax6000-rejestrator, task #107).
-# usage: luci-rejestrator status | events [lines] | log [lines] | summary
+# usage: luci-rejestrator status | events [lines] | log [lines] | summary | syslog [hide] [dns] | dnslog
 #   status   JSON: the service, where it writes, USB storage, clock, session, files of the day,
 #            the load now, a running 5-minute sharing
 #   events   the last lines of zdarzenia.log (categorised events) in the current directory
 #   log      the last lines of system.log in the current directory
 #   summary  "ax6000-rejestrator podsumuj": writes and prints the summary of the day
+#   syslog   what logread shows: hide 1 hides MAC and IP addresses, dns 1 keeps the DNS queries
+#   dnslog   1 when dnsmasq logs every DNS query (its logqueries), else 0
 
 BIN=/usr/sbin/ax6000-rejestrator
 STATE=/tmp/ax6000-rejestrator
@@ -50,6 +52,8 @@ status() {
 	''|/tmp/*) json_add_boolean on_usb 0 ;;
 	*) json_add_boolean on_usb 1 ;;
 	esac
+	# the driver of the Runner is loaded: its guard has settings on the page
+	[ -d /sys/module/bcm4908_rdp ] && json_add_boolean runner 1
 	set -- $(mount_of "$d")
 	json_add_string mountpoint "$1"
 	json_add_string device "$2"
@@ -123,8 +127,16 @@ log)
 summary)
 	[ -x "$BIN" ] && "$BIN" podsumuj
 	;;
+syslog)
+	[ "$2" = 0 ] && hide=0 || hide=1
+	[ "$3" = 1 ] && dns=1 || dns=0
+	[ -x "$BIN" ] && "$BIN" syslog "$hide" "$dns"
+	;;
+dnslog)
+	[ "$(uci -q get dhcp.@dnsmasq[0].logqueries)" = 1 ] && echo 1 || echo 0
+	;;
 *)
-	echo "usage: $0 status | events [lines] | log [lines] | summary" >&2
+	echo "usage: $0 status | events [lines] | log [lines] | summary | syslog [hide] [dns] | dnslog" >&2
 	exit 1
 	;;
 esac

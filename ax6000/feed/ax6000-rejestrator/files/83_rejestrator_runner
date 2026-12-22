@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+# A config kept from before the guard of the Runner gets its section, with the restart off.
+uci -q get ax6000-rejestrator.runner >/dev/null && exit 0
+uci -q batch <<-UCI
+	set ax6000-rejestrator.runner=runner
+	set ax6000-rejestrator.runner.mem_warn_mb='256'
+	set ax6000-rejestrator.runner.mem_limit_mb='512'
+	set ax6000-rejestrator.runner.mem_reset='1'
+	set ax6000-rejestrator.runner.mem_reboot='0'
+	set ax6000-rejestrator.runner.watchdog='1'
+	commit ax6000-rejestrator
+UCI
+exit 0

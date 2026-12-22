@@ -9,7 +9,7 @@ LUCI_PKGARCH:=all
 # Explicit version for the package manager: this app is not in the LuCI git
 # history, so luci.mk would call every build "0" and apk could never tell a
 # newer one from an older one. Bump it with every change that goes out.
-PKG_VERSION:=1.1.1
+PKG_VERSION:=1.3.2
 PKG_RELEASE:=1
 
 include $(TOPDIR)/feeds/luci/luci.mk

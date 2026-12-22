@@ -14,7 +14,10 @@
 #                    direction (WAN, LAN, each radio), drops, connection counts, per radio
 #                    clients/weak clients/weakest signal/channel - numbers only
 #   ping.csv         every PING_INTERVAL s: RTT/loss to the gateway and the internet
-#   wifi.csv         every 60 s: per client signal, rates, retries, failures
+#   wifi.csv         every 60 s: per client signal, rates, retries, failures, packets
+#   runner.csv       every INTERVAL s, with the Runner driver loaded: its watchdog's resets, frames too
+#                    long, memory taken since the start, free frame buffers, frames in its hands,
+#                    connections in hardware, flows to Wi-Fi and the TX completions it reads per radio
 #   migawki.log      what the CPUs were doing when a lag started
 #   temperatury.txt  now / hottest in the last hour / hottest in 24 h, per sensor
 #   podsumowanie.txt daily summary (after midnight and on "ax6000-rejestrator podsumuj")
@@ -26,6 +29,8 @@
 # moment ("|| load: ..."), and the summary sets each problem against the load in
 # the 5 minutes before it. With anonymize on (default) no MAC or IP address is
 # written: a MAC becomes a per-boot alias (dev-1a2b), an address "IPv4"/"IPv6".
+# With dns_queries off (default) the queries dnsmasq logs (its log-queries) stay out
+# of system.log: they name every site a device asks for.
 #
 # usage: ax6000-rejestrator [run|podsumuj [dir]|status]
 
@@ -41,7 +46,14 @@ config_get RAM_MAX_KB main ram_max_kb 4096
 config_get TARGETS main ping_targets "gateway 1.1.1.1"
 config_get DIRNAME main dirname ax6000-logi
 config_get_bool ANON main anonymize 1
+config_get_bool DNSQ main dns_queries 0
 config_get WEAK_DBM main weak_dbm -75
+# the guard of the Runner's driver, set by this logger
+config_get R_WARN runner mem_warn_mb 256
+config_get R_LIMIT runner mem_limit_mb 512
+config_get_bool R_RESET runner mem_reset 1
+config_get_bool R_REBOOT runner mem_reboot 0
+config_get R_WATCHDOG runner watchdog 1
 
 RAMDIR=/tmp/$DIRNAME
 STATE=/tmp/ax6000-rejestrator
@@ -170,6 +182,7 @@ PATTERNS='JADRO|[^a-z]oops|[^a-z]bug:|warning: cpu|kernel panic|call trace|inter
 SIEC|tx timeout|netdev watchdog|bcm4908_enet.*(error|fail)|link is down|link is up
 WIFI|no pktid|flowring creation failed|brcmf_.*(error|fail|timeout|trap|halt)|firmware (trap|crash|halt)|hwa-rxpost stop|ap-disabled|interface state [a-z_]*->disabled|radar[^_]|radar$|dfs: .*(fail|no cac|next try|dfs_ap_move)|dfs: firmware event [0-9]+, status [1-9]|dfs-cac-aborted
 KLIENT|ap-sta-connected|ap-sta-disconnected|(deauthenticated|disassociated) due to
+RUNNER|bcm4908-rdp.*(runner stopped|restarting the runner|runner back up|overflow|memory:|not back up|no phy|lan stays)
 USB|usb [0-9-]*: (usb disconnect|reset)|blk_update_request: .*error|buffer i/o error|ext4-fs error|exfat.*error|fat-fs.*error|remounting filesystem read-only|not properly unmounted|check_filesystem
 USLUGA|respawn|crashed|procd:.*(crash|died)'
 # known, harmless lines of every boot/AP start: they stay in system.log only.
@@ -184,13 +197,17 @@ BOOT_GRACE=120
 
 classify() {	# stdin: log lines -> system.log + zdarzenia.log
 	awk -v pats="$PATTERNS" -v ign="$IGNORE" -v grace="$BOOT_GRACE" -v sf="$STATE/dir" \
-		-v lf="$STATE/load-now" -v ANON="$ANON" -v SALT="$(salt)" "$ALIAS_AWK"'
+		-v lf="$STATE/load-now" -v ANON="$ANON" -v DNSQ="$DNSQ" -v SALT="$(salt)" "$ALIAS_AWK"'
 		BEGIN {
 			n = split(pats, P, "\n")
 			for (i = 1; i <= n; i++) { k = index(P[i], "|"); C[i] = substr(P[i], 1, k - 1); R[i] = substr(P[i], k + 1) }
 		}
 		{
 			line = $0
+			# a query, its forwarding or its answer, with log-queries in either format
+			# ("query[A] x from a", "123 a/port reply x is b"): only with dns_queries on
+			if (!DNSQ && line ~ /dnsmasq\[[0-9]+\]: ([0-9]+ [^ ]+ )?(query\[|forwarded |reply |cached |cached-stale |config |validation |\/[^ ]+ [^ ]+ is )/)
+				next
 			if (ANON) {
 				line = anon(line)
 				# a DHCP line names the device after its address: keep only the alias
@@ -478,6 +495,75 @@ load_sample() {	# <phys> [csv]: $STATE/load-now and, with csv, one row of it
 	}'
 }
 
+# the settings of the guard go to the driver when the logger starts: saving them restarts it
+runner_settings() {
+	local m=/sys/module/bcm4908_rdp/parameters
+	[ -d "$m" ] || return 0
+	echo "$R_WARN" > "$m/mem_warn_mb"
+	echo "$R_LIMIT" > "$m/mem_limit_mb"
+	echo "$R_RESET" > "$m/mem_reset"
+	echo "$R_REBOOT" > "$m/mem_reboot"
+	echo "$R_WATCHDOG" > "$m/watchdog"
+}
+
+# who has the memory: everything a report of the driver leaves out
+runner_memory_report() {	# <file>
+	{
+		cat /proc/meminfo
+		echo "--- programs, kB"
+		awk '/^Name:/ { n = $2 } /^VmRSS:/ { print $2, n }' /proc/[0-9]*/status 2>/dev/null | sort -rn | head -n 15
+		echo "--- kernel objects, MB"
+		[ -r /proc/slabinfo ] && awk 'NR > 2 { printf "%.1f %s\n", $3 * $4 / 1048576, $1 }' /proc/slabinfo | sort -rn | head -n 15
+		echo "--- /tmp, kB"
+		du -k /tmp 2>/dev/null | tail -n 1
+		echo "--- conntrack"
+		wc -l < /proc/net/nf_conntrack
+		echo "--- driver"
+		cat /proc/bcm4908-rdp
+	} > "$1" 2>/dev/null
+}
+
+# Memory grown since the start, as the driver counts it. Over the warning: a report of who has it. Over
+# the limit: what can be given back without a restart is; the driver resets the Runner if it holds the
+# frames, and restarts the router only if told to.
+runner_guard() {
+	local g f
+	g="$(awk -F= '$1 == "mem_growth_mb" { print $2 }' /proc/bcm4908-rdp)"
+	[ -n "$g" ] || return 0
+	if [ "$g" -lt "$R_WARN" ]; then
+		rm -f "$STATE/pamiec-raport" "$STATE/pamiec-limit"
+		return 0
+	fi
+	if [ ! -e "$STATE/pamiec-raport" ]; then
+		touch "$STATE/pamiec-raport"
+		f="$DIR/pamiec-$(date +%H%M%S).txt"
+		runner_memory_report "$f"
+		event PAMIEC "memory +$g MB since the start, who has it: $(basename "$f")"
+	fi
+	if [ "$g" -ge "$R_LIMIT" ] && [ ! -e "$STATE/pamiec-limit" ]; then
+		touch "$STATE/pamiec-limit"
+		sync
+		echo 3 > /proc/sys/vm/drop_caches
+		f="$DIR/pamiec-$(date +%H%M%S).txt"
+		runner_memory_report "$f"
+		event PAMIEC "memory +$g MB, over the limit of $R_LIMIT: caches given back, restart of the router $([ "$R_REBOOT" = 1 ] && echo on || echo off), $(basename "$f")"
+	fi
+}
+
+# name=value lines of the driver -> one row; no module, no file
+runner_sample() {
+	[ -r /proc/bcm4908-rdp ] || return 0
+	csv_header "$DIR/runner.csv" "time;uptime;resets;last_reason;overlong;overlong_len;mem_growth_MB;fpm_free;tx_pending;cpu_frames;cpu_drops;lan_conduit;lan_tx;lan_tx_err;lan_tx_bad;flows;flows_added;flows_refused;flows_failed;flows_tos;flows_moved;flows_wifi_wait;flows_wifi_mixed;wifi0_on;wifi0_completions;wifi1_on;wifi1_completions"
+	awk -F= -v t="$(now);$(upt)" '{ v[$1] = $2 } END {
+		n = split("resets last_reason overlong overlong_len mem_growth_mb fpm_free tx_pending cpu_frames cpu_drops lan_conduit lan_tx lan_tx_err lan_tx_bad flows flows_added flows_refused flows_failed flows_tos flows_moved flows_wifi_wait flows_wifi_mixed wifi0_on wifi0_completions wifi1_on wifi1_completions", k, " ")
+		printf "%s", t
+		for (i = 1; i <= n; i++)
+			printf ";%s", v[k[i]]
+		printf "\n"
+	}' /proc/bcm4908-rdp >> "$DIR/runner.csv"
+	runner_guard
+}
+
 stat_loop() {
 	local c0 c1 t tw w0 w1 e0 e1 wd0 wd1 pd0 pd1 dt=$INTERVAL heat mem prev="" day k=0 phys="" lhdr="" seen="-" now_seen p np ready="" radios
 	# radios set up in /etc/config/wireless: load.csv waits for their phys (see below)
@@ -522,6 +608,7 @@ stat_loop() {
 			load_sample "$phys"
 		fi
 		[ "$mem" -lt 20 ] && event PAMIEC "low free memory: $mem MB"
+		runner_sample
 		c0="$c1"; w0="$w1"; e0="$e1"; wd0="$wd1"; pd0="$pd1"
 		# without a USB stick the files live in RAM: keep them small
 		case "$DIR" in /tmp/*)
@@ -596,11 +683,13 @@ wifi_loop() {	# per client; with anonymize on the client is its alias (dev-1a2b)
 	local ifc
 	while :; do
 		cur_dir
-		csv_header "$DIR/wifi.csv" "time;interface;client;signal_dBm;tx_bitrate;rx_bitrate;inactive_ms;tx_retries;tx_failed;connected_s"
+		csv_header "$DIR/wifi.csv" "time;interface;client;signal_dBm;tx_bitrate;rx_bitrate;inactive_ms;tx_retries;tx_failed;connected_s;tx_packets;rx_packets"
 		for ifc in $(ls /sys/class/net 2>/dev/null | grep '^phy[0-9]*-ap[0-9]*$'); do
 			iw dev "$ifc" station dump 2>/dev/null | awk -v t="$(now)" -v i="$ifc" -v ANON="$ANON" -v SALT="$(salt)" "$ALIAS_AWK"'
-				function out() { if (m != "") print t ";" i ";" (ANON ? alias(m) : m) ";" s ";" tx ";" rx ";" ia ";" rt ";" fl ";" ct }
-				/^Station/ { out(); m = $2; s = tx = rx = ia = rt = fl = ct = "" }
+				function out() { if (m != "") print t ";" i ";" (ANON ? alias(m) : m) ";" s ";" tx ";" rx ";" ia ";" rt ";" fl ";" ct ";" tp ";" rp }
+				/^Station/ { out(); m = $2; s = tx = rx = ia = rt = fl = ct = tp = rp = "" }
+				/tx packets:/ { tp = $3 }
+				/rx packets:/ { rp = $3 }
 				/signal:/ { s = $2 }
 				/tx bitrate:/ { sub(/.*tx bitrate:[ \t]*/, ""); tx = $0 }
 				/rx bitrate:/ { sub(/.*rx bitrate:[ \t]*/, ""); rx = $0 }
@@ -674,7 +763,7 @@ summary() {	# [day directory]
 				}
 				END {
 					while ((getline l < ev) > 0) {
-						if (l !~ /\[(JADRO|NIECZYSTY|WIFI|SIEC|USLUGA|USB|LAG|PAMIEC|CIEPLO)\]/ || l ~ /OK again|link is up/) continue
+						if (l !~ /\[(JADRO|NIECZYSTY|WIFI|SIEC|RUNNER|USLUGA|USB|LAG|PAMIEC|CIEPLO)\]/ || l ~ /OK again|link is up/) continue
 						match(l, /\[[A-Z]+\]/); cat = substr(l, RSTART, RLENGTH); txt = substr(l, RSTART + RLENGTH + 1)
 						np++
 						if (cat == "[NIECZYSTY]") {	# the crash was before this start: its load is in the last sign of life
@@ -755,6 +844,7 @@ cleanup() {
 }
 
 run() {
+	runner_settings
 	local root last k v n=0 p_start="" p_clean="" life="" had_state=""
 	root="$(usb_root)" || root="$RAMDIR"
 	mkdir -p "$root"
@@ -809,6 +899,19 @@ run() {
 case "${1:-run}" in
 run) run ;;
 podsumuj) [ -e "$STATE/dir" ] || refresh_dir; summary "$2"; cur_dir; cat "${2:-$DIR}/podsumowanie.txt" ;;
+# syslog [hide] [dns]: what logread shows, for the LuCI page: hide 1 (default) hides MAC and IP
+# addresses as in system.log, dns 1 keeps the DNS queries (left out by default, as in system.log)
+syslog) logread 2>/dev/null | awk -v ANON="${2:-1}" -v DNSQ="${3:-0}" -v SALT="$(salt)" "$ALIAS_AWK"'
+	!DNSQ && $0 ~ /dnsmasq\[[0-9]+\]: ([0-9]+ [^ ]+ )?(query\[|forwarded |reply |cached |cached-stale |config |validation |\/[^ ]+ [^ ]+ is )/ { next }
+	{
+		line = $0
+		if (ANON) {
+			line = anon(line)
+			if (line ~ /dnsmasq-dhcp/ && match(line, /dev-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]/))
+				line = substr(line, 1, RSTART + RLENGTH - 1)
+		}
+		print line
+	}' ;;
 status) [ -e "$STATE/dir" ] || refresh_dir; cur_dir; echo "writing to: $DIR"; [ -s "$STATE/load-now" ] && echo "load now: $(cat "$STATE/load-now")"; ls -la "$DIR" 2>/dev/null; echo; cat "$STATE/temperatury" 2>/dev/null ;;
 *) sed -n '4,30p' "$0"; exit 1 ;;
 esac

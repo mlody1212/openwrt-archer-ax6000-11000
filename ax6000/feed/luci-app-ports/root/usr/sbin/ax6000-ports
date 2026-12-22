@@ -474,16 +474,18 @@ ext_datapath() { ext_trunk >/dev/null; }
 # Which build this is, from what the running system has and not from a version
 # string, so a module loaded by hand counts too:
 #
-#   runner      2.5G WAN and LAN1-8 together, LAN5-8 through the Runner (rnr0)
+#   runner      the bcm4908-rdp driver runs: 2.5G WAN and LAN1-8 together, the
+#               WAN on the Runner and LAN5-8 on the "sw" trunk (in early builds
+#               on rnr0). Checked first: the Runner build has "sw" as well.
 #   runner-off  the image has the Runner, but the driver is not running
 #   wan         2.5G WAN + LAN1-4; LAN5-8 have no way to the CPU
 #   lan58       LAN5-8 on SF2 port 7 as the "sw" trunk; WAN on a LAN socket
 #   lan58dsa    the same with lan5..lan8 as DSA ports (b53)
 build_kind() {
-	if ext_kernel_owned; then
-		echo lan58dsa
-	elif [ -e /sys/class/net/rnr0 ]; then
+	if [ -e /proc/bcm4908-rdp ] || [ -e /sys/class/net/rnr0 ]; then
 		echo runner
+	elif ext_kernel_owned; then
+		echo lan58dsa
 	elif [ -e /sys/class/net/sw ]; then
 		echo lan58
 	elif ls -d /proc/device-tree/runner@* >/dev/null 2>&1; then
@@ -668,14 +670,16 @@ ext_stats() {
 
 # Which devices sit behind which socket: the chip's address table, read with the ARL
 # search of arl_ops_95 (drivers/net/dsa/b53): page 0x05, 0x50 = control (bit 7 start and
-# busy, bit 0 a result is ready), results at 0x60 (MAC + VID) and 0x68 (port, bit 16
-# valid). The uplink's entries (port 8) are the router's side and are left out. Names
-# come from the DHCP leases. Read at most every ARL_AGE seconds.
+# busy, bit 0 a result is ready), two results per step at 0x60/0x68 and 0x70/0x78 (MAC +
+# VID, then port with bit 16 valid). The chip moves on only once both are read, as
+# b53_arl_search() does for chips with more than two bins: reading the first alone
+# returns the same entry again. The uplink's entries (port 8) are the router's side
+# and are left out. Names come from the DHCP leases. Read at most every ARL_AGE seconds.
 ARL_CACHE=/tmp/ax6000-ports.arl
 ARL_AGE=14
 
 ext_arl_read() {
-	local n c a h i v f0 f1 f p mac ip name first=1 seen=" "
+	local n s c a h i v f0 f1 f p mac ip name first=1 seen=" "
 
 	_m 0x10 "$(printf 0x%04x $(((0x05 << 8) | 1)))" >/dev/null 2>&1
 	_m 0x18 0x0080 >/dev/null 2>&1
@@ -688,27 +692,29 @@ ext_arl_read() {
 		c=$(_m 0x18)
 		[ $(( ${c:-0} & 0x80 )) = 0 ] && break
 		[ $(( c & 1 )) = 1 ] || continue
-		_m 0x11 "$(printf 0x%04x $(((0x60 << 8) | 2)))" >/dev/null 2>&1
-		a=$(_m 0x18); h=$(_m 0x19); i=$(_m 0x1a); v=$(_m 0x1b)
-		_m 0x11 "$(printf 0x%04x $(((0x68 << 8) | 2)))" >/dev/null 2>&1
-		f0=$(_m 0x18); f1=$(_m 0x19)
-		f=$(( (${f1:-0} << 16) | ${f0:-0} ))
-		[ $(( f & 0x10000 )) != 0 ] || continue
-		p=$(( f & 0x1ff ))
-		[ "$p" -le 3 ] || continue
-		mac=$(printf '%02x:%02x:%02x:%02x:%02x:%02x' $(( (${i:-0} >> 8) & 255 )) $(( ${i:-0} & 255 )) \
-			$(( (${h:-0} >> 8) & 255 )) $(( ${h:-0} & 255 )) $(( (${a:-0} >> 8) & 255 )) $(( ${a:-0} & 255 )))
-		v=$(( ${v:-0} & 0xfff ))
-		# with VLANs off the chip keeps one entry per MAC at VID 0; list each pair once
-		case "$seen" in *" $p/$mac/$v "*) continue ;; esac
-		seen="$seen$p/$mac/$v "
-		ip=$(awk -v m="$mac" '$2 == m { print $3; exit }' /tmp/dhcp.leases 2>/dev/null)
-		name=$(awk -v m="$mac" '$2 == m { print $4; exit }' /tmp/dhcp.leases 2>/dev/null)
-		[ "$name" = "*" ] && name=""
-		[ "$first" = 1 ] || printf ','
-		first=0
-		printf '{"socket":"%s","port":"lan%s","mac":"%s","vid":%s,"ip":"%s","name":"%s"}' \
-			"$(socket_of "lan$((p + 5))")" "$((p + 5))" "$mac" "$v" "$ip" "$name"
+		for s in 0 1; do
+			_m 0x11 "$(printf 0x%04x $((((0x60 + s * 16) << 8) | 2)))" >/dev/null 2>&1
+			a=$(_m 0x18); h=$(_m 0x19); i=$(_m 0x1a); v=$(_m 0x1b)
+			_m 0x11 "$(printf 0x%04x $((((0x68 + s * 16) << 8) | 2)))" >/dev/null 2>&1
+			f0=$(_m 0x18); f1=$(_m 0x19)
+			f=$(( (${f1:-0} << 16) | ${f0:-0} ))
+			[ $(( f & 0x10000 )) != 0 ] || continue
+			p=$(( f & 0x1ff ))
+			[ "$p" -le 3 ] || continue
+			mac=$(printf '%02x:%02x:%02x:%02x:%02x:%02x' $(( (${i:-0} >> 8) & 255 )) $(( ${i:-0} & 255 )) \
+				$(( (${h:-0} >> 8) & 255 )) $(( ${h:-0} & 255 )) $(( (${a:-0} >> 8) & 255 )) $(( ${a:-0} & 255 )))
+			v=$(( ${v:-0} & 0xfff ))
+			# with VLANs off the chip keeps one entry per MAC at VID 0; list each pair once
+			case "$seen" in *" $p/$mac/$v "*) continue ;; esac
+			seen="$seen$p/$mac/$v "
+			ip=$(awk -v m="$mac" '$2 == m { print $3; exit }' /tmp/dhcp.leases 2>/dev/null)
+			name=$(awk -v m="$mac" '$2 == m { print $4; exit }' /tmp/dhcp.leases 2>/dev/null)
+			[ "$name" = "*" ] && name=""
+			[ "$first" = 1 ] || printf ','
+			first=0
+			printf '{"socket":"%s","port":"lan%s","mac":"%s","vid":%s,"ip":"%s","name":"%s"}' \
+				"$(socket_of "lan$((p + 5))")" "$((p + 5))" "$mac" "$v" "$ip" "$name"
+		done
 	done
 	printf ']}\n'
 }

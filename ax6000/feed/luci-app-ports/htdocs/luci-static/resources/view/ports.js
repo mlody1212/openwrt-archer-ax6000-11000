@@ -121,10 +121,13 @@ function buildNote(d) {
 
 	switch (d && d.build) {
 	case 'runner':
+		// settings kept from an image without the Runner do not have the trunk in br-lan
+		if (!(d.ports || []).some(function (p) { return p.switch === 'bcm53134' && p.role; }))
+			return [ 'warning', _('Build with the Runner'),
+				_('The Runner works, but LAN 5 – 8 do not reach the LAN yet: %s is in no network. Add it to the ports of br-lan (Network → Interfaces → Devices).')
+					.format(d.trunk || 'sw') ];
 		return [ 'success', _('Build with the Runner'),
-			(d.trunk === 'rnr0' && !(d.ports || []).some(function (p) { return p.switch === 'bcm53134' && p.role; }))
-				? _('WAN and LAN 1 – 8 can work together, but rnr0 is in no network yet, so LAN 5 – 8 do not reach the LAN.')
-				: _('WAN and LAN 1 – 8 work together. LAN 5 – 8 go through the Runner (rnr0). The CPU still does the forwarding: no hardware NAT yet.') ];
+			_('WAN and LAN 1 – 8 work together. The Runner forwards between WAN and LAN (NAT) in hardware, without the CPU. Its state and settings: Network → Runner.') ];
 	case 'runner-off':
 		return [ 'warning', _('Build with the Runner, driver not running'),
 			_('This image has the Runner, but it is not running: the bcm4908-rdp driver is not loaded, or /lib/firmware/rdp has no microcode. WAN and LAN 1 – 4 work, LAN 5 – 8 carry no traffic.') ];
