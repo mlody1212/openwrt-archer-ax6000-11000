@@ -137,6 +137,23 @@ _limits_program() {
 # per-port callback: power the downstream PHY, record dev:pvid:enabled
 PLIST=""
 TLIST=""
+# The PHY settings Broadcom's own driver for this chip (OpenMDK) starts each PHY
+# with, and which the chip does not come up with:
+#   - auto-MDIX also with auto-negotiation off (a speed forced on the Ports page):
+#     register 0x18, shadow 7, bit 9;
+#   - "PHY power control errata fix for optimal performance": register 0x18,
+#     shadow 2 = 0xc042 instead of 0x06c2 (bits the data sheet calls reserved).
+# Neither touches the link that is up. Auto power-down, the third one there, stays
+# off: it saves little, and a socket may take longer to notice a cable.
+_phy_setup() { # port
+	local v
+	mdio "$BUS" "$1" 0x18 0x7007 >/dev/null 2>&1
+	v=$(mdio "$BUS" "$1" 0x18 2>/dev/null)
+	[ -n "$v" ] || return 0
+	mdio "$BUS" "$1" 0x18 "$(printf 0x%04x $(( 0x8207 | (v & 0x0ff8) )))" >/dev/null 2>&1
+	mdio "$BUS" "$1" 0x18 0xc042 >/dev/null 2>&1
+}
+
 PROT=0
 _port_cb() {
 	local cfg=$1 dev pvid en tagged v prot storm rate_in rate_out
@@ -151,6 +168,7 @@ _port_cb() {
 	config_get rate_out "$cfg" rate_out ""
 	[ "$prot" = 1 ] && PROT=$(( PROT | (1<<dev) ))
 	_limits_program "$dev" "$(_mbps "$storm")" "$(_mbps "$rate_in")" "$(_mbps "$rate_out")"
+	_phy_setup "$dev"
 	# The PHY of port N answers at MDIO address N (test T-B0: ID 0xae02:0x5350
 	# at 0-3); its pages cannot be reached through the pseudo-PHY (data sheet
 	# 4.6.4: writing page 0x10+N only latched "Prohibit Access"). Only the
