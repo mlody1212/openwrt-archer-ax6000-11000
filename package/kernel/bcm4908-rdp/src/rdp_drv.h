@@ -92,7 +92,7 @@ u32 rdp_fpm_free_tokens(void);
 /* rdp_rx.c: frames longer than a frame can be, the sign of a list gone wrong */
 extern u64 rdp_rx_overlong;
 extern u32 rdp_rx_overlong_len, rdp_rx_overlong_port, rdp_rx_overlong_reason;
-void rdp_emac_speed(int speed, bool full);
+void rdp_emac_link(int speed, bool full, bool rx_pause, bool tx_pause);
 void rdp_rx_counters_show(struct seq_file *s);
 void rdp_rx_coalesce(void);
 void rdp_emac_stats_update(void);

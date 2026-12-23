@@ -68,6 +68,8 @@ u64 rdp_rx_overlong;
 u32 rdp_rx_overlong_len, rdp_rx_overlong_port, rdp_rx_overlong_reason;
 static int rdp_emac_rate = rdpa_emac_rate_1g;
 static bool rdp_emac_full = true;
+/* without a PHY both stay allowed; with one they are what the two ends agreed on (rdp_net_adjust_link()) */
+static bool rdp_emac_rx_pause = true, rdp_emac_tx_pause = true;
 static struct rdp_rx_ring rdp_rx[RDP_RX_QUEUES];
 static DEFINE_MUTEX(rdp_rx_lock);
 static bool rdp_rx_ready;
@@ -257,9 +259,11 @@ static void rdp_emac_init(struct device *dev)
 	mac_hwapi_set_external_conf(RDP_EMAC, 0);
 	mac_hwapi_set_unimac_cfg(RDP_EMAC, 1);
 	mac_hwapi_get_configuration(RDP_EMAC, &cfg);
-	/* the BCM53134's IMP is forced to 1000/full; a PHY tells otherwise through rdp_emac_speed() */
+	/* the BCM53134's IMP is forced to 1000/full; a PHY tells otherwise through rdp_emac_link() */
 	cfg.rate = rdp_emac_rate;
 	cfg.full_duplex = rdp_emac_full;
+	cfg.rx_flow_control = rdp_emac_rx_pause;
+	cfg.tx_flow_control = rdp_emac_tx_pause;
 	mac_hwapi_set_configuration(RDP_EMAC, &cfg);
 	mac_hwapi_set_rxtx_enable(RDP_EMAC, 1, 1);
 
@@ -268,7 +272,7 @@ static void rdp_emac_init(struct device *dev)
 }
 
 /* from the link state of the PHY behind EMAC 3 */
-void rdp_emac_speed(int speed, bool full)
+void rdp_emac_link(int speed, bool full, bool rx_pause, bool tx_pause)
 {
 	rdpa_emac_cfg_t cfg = {};
 
@@ -276,6 +280,8 @@ void rdp_emac_speed(int speed, bool full)
 	rdp_emac_rate = speed == 2500 ? rdpa_emac_rate_2_5g : speed == 100 ? rdpa_emac_rate_100m :
 			speed == 10 ? rdpa_emac_rate_10m : rdpa_emac_rate_1g;
 	rdp_emac_full = full;
+	rdp_emac_rx_pause = rx_pause;
+	rdp_emac_tx_pause = tx_pause;
 	if (rdp_hw_lock())
 		return;
 	/* a restart that failed half way: without the CPU rings its receiver stays off */
@@ -283,6 +289,8 @@ void rdp_emac_speed(int speed, bool full)
 		mac_hwapi_get_configuration(RDP_EMAC, &cfg);
 		cfg.rate = rdp_emac_rate;
 		cfg.full_duplex = full;
+		cfg.rx_flow_control = rx_pause;
+		cfg.tx_flow_control = tx_pause;
 		mac_hwapi_set_configuration(RDP_EMAC, &cfg);
 		mac_hwapi_set_rxtx_enable(RDP_EMAC, 1, 1);
 	}

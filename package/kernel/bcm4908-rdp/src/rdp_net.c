@@ -37,6 +37,8 @@ struct rdp_net {
 	struct napi_struct napi;
 	int irq;
 	int speed, duplex, link;
+	bool rx_pause, tx_pause;	/* as the EMAC has them */
+	struct ethtool_pauseparam pause;	/* as asked for with ethtool -A */
 	bool napi_on, quiesced;
 	u64 tx_frames;		/* handed to the Runner, for the watchdog */
 };
@@ -244,15 +246,52 @@ static void rdp_net_adjust_link(struct net_device *ndev)
 {
 	struct rdp_net *n = netdev_priv(ndev);
 	struct phy_device *phy = ndev->phydev;
+	bool full = phy->duplex == DUPLEX_FULL;
+	bool rx = full && n->pause.rx_pause, tx = full && n->pause.tx_pause;
 
-	if (phy->link == n->link && phy->speed == n->speed && phy->duplex == n->duplex)
+	/* what the two ends agreed on; with that off, what was asked for */
+	if (n->pause.autoneg)
+		phy_get_pause(phy, &tx, &rx);
+	if (phy->link == n->link && phy->speed == n->speed && phy->duplex == n->duplex && rx == n->rx_pause &&
+	    tx == n->tx_pause)
 		return;
 	n->link = phy->link;
 	n->speed = phy->speed;
 	n->duplex = phy->duplex;
+	n->rx_pause = rx;
+	n->tx_pause = tx;
 	if (phy->link)
-		rdp_emac_speed(phy->speed, phy->duplex == DUPLEX_FULL);
+		rdp_emac_link(phy->speed, full, rx, tx);
 	phy_print_status(phy);
+}
+
+static void rdp_net_get_pauseparam(struct net_device *ndev, struct ethtool_pauseparam *pause)
+{
+	struct rdp_net *n = netdev_priv(ndev);
+
+	pause->autoneg = n->pause.autoneg;
+	pause->rx_pause = n->pause.rx_pause;
+	pause->tx_pause = n->pause.tx_pause;
+}
+
+static int rdp_net_set_pauseparam(struct net_device *ndev, struct ethtool_pauseparam *pause)
+{
+	struct rdp_net *n = netdev_priv(ndev);
+	struct phy_device *phy = ndev->phydev;
+
+	if (!phy_validate_pause(phy, pause))
+		return -EINVAL;
+	/* the PHY's state machine reads them */
+	mutex_lock(&phy->lock);
+	n->pause = *pause;
+	mutex_unlock(&phy->lock);
+	/* negotiates again if that changes what is offered to the other end */
+	phy_set_asym_pause(phy, pause->rx_pause, pause->tx_pause);
+	mutex_lock(&phy->lock);
+	if (phy->link)
+		rdp_net_adjust_link(ndev);
+	mutex_unlock(&phy->lock);
+	return 0;
 }
 
 static const struct ethtool_ops rdp_net_ethtool_ops = {
@@ -260,6 +299,8 @@ static const struct ethtool_ops rdp_net_ethtool_ops = {
 	.get_link_ksettings	= phy_ethtool_get_link_ksettings,
 	.set_link_ksettings	= phy_ethtool_set_link_ksettings,
 	.nway_reset		= phy_ethtool_nway_reset,
+	.get_pauseparam		= rdp_net_get_pauseparam,
+	.set_pauseparam		= rdp_net_set_pauseparam,
 };
 
 struct net_device *rdp_net_wan(void)
@@ -329,6 +370,8 @@ int rdp_net_init(struct platform_device *pdev)
 			return err;
 		/* the EMAC and the SerDes end here, the PHY itself could go on */
 		phy_set_max_speed(phy, SPEED_2500);
+		/* no pause until ethtool -A asks for it: nothing of it is offered to the other end */
+		n->pause.autoneg = AUTONEG_ENABLE;
 	}
 
 	err = devm_register_netdev(dev, ndev);
