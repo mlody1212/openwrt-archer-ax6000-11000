@@ -65,6 +65,7 @@ int rdp_restart(void);
 #ifdef RDP_TEST
 extern int rdp_test_fail[3];
 void rdp_wd_test_give_up(void);
+int rdp_test_lan(bool runner);
 #endif
 /* rdp_lan.c */
 int rdp_lan_tables(void);

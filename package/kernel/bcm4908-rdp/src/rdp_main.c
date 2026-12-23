@@ -1137,6 +1137,20 @@ static void rdp_wd_fn(struct work_struct *w)
 }
 
 #ifdef RDP_TEST
+/* for the lab: the LAN to the Runner or to bcm4908_enet, not in the middle of a restart */
+int rdp_test_lan(bool runner)
+{
+	int err = 0;
+
+	mutex_lock(&rdp_restart_mutex);
+	if (runner)
+		err = rdp_lan_cutover();
+	else
+		rdp_lan_back();
+	mutex_unlock(&rdp_restart_mutex);
+	return err;
+}
+
 void rdp_wd_test_give_up(void)
 {
 	rdp_wd_give_up(rdp_self, 0);

@@ -1813,12 +1813,6 @@ static void fc_test_sf2sel_restore(struct work_struct *w)
 }
 static DECLARE_DELAYED_WORK(fc_test_sf2sel_work, fc_test_sf2sel_restore);
 
-static void fc_test_lan_back(struct work_struct *w)
-{
-	rdp_lan_back();
-}
-static DECLARE_DELAYED_WORK(fc_test_lan_back_work, fc_test_lan_back);
-
 static int fc_test_sf2sel_cmd(const char *cmd)
 {
 	unsigned int sec;
@@ -1833,13 +1827,6 @@ static int fc_test_sf2sel_cmd(const char *cmd)
 	if (!strcmp(cmd, "off")) {
 		mod_delayed_work(system_wq, &fc_test_sf2sel_work, 0);
 		return 0;
-	}
-	if (sscanf(cmd, "conduit %u", &sec) == 1 && sec) {
-		int rc = rdp_lan_cutover();
-
-		if (!rc)
-			schedule_delayed_work(&fc_test_lan_back_work, sec * HZ);
-		return rc;
 	}
 	if (!strcmp(cmd, "show")) {
 		void __iomem *r = ioremap(FC_TEST_SF2_CTRL, 4);
@@ -2127,12 +2114,10 @@ static ssize_t fc_test_write(struct file *file, const char __user *ubuf, size_t 
 		rc = rdp_restart();
 		return rc ? rc : len;
 	}
-	if (!strcmp(command, "lanback")) {
-		rdp_lan_back();
-		return len;
-	}
+	if (!strcmp(command, "lanback"))
+		return rdp_test_lan(false) ?: len;
 	if (!strcmp(command, "lancut")) {
-		rc = rdp_lan_cutover();
+		rc = rdp_test_lan(true);
 		return rc ? rc : len;
 	}
 	if (!strcmp(command, "giveup")) {
