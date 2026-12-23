@@ -89,6 +89,15 @@ static void rdp_wan_back(void *unused)
 	rdp_wan_sw = NULL;
 }
 
+/* the CPU rings or the interface did not come up: the WAN works on the switch as it does without the Runner */
+void rdp_wan_return(struct device *dev)
+{
+	if (!rdp_wan_sw)
+		return;
+	devm_release_action(dev, rdp_wan_back, NULL);
+	dev_info(dev, "the WAN socket is back on the switch\n");
+}
+
 int rdp_wan_takeover(struct device *dev)
 {
 	struct device_node *rnr = dev->of_node, *sw_np, *port = NULL, *phy = NULL;

@@ -557,9 +557,9 @@ extern void rdd_restart_clear(void);
 extern void rdd_tm_restart_clear(void);
 
 #ifdef RDP_TEST
-/* for the lab: how many of the next restarts fail, with the block off and with the datapath up */
-static int test_fail[2];
-module_param_array(test_fail, int, NULL, 0644);
+/* for the lab: how many of the next restarts fail, with the block off and with the datapath up; the interface at the start */
+int rdp_test_fail[3];
+module_param_array_named(test_fail, rdp_test_fail, int, NULL, 0644);
 
 /* and an end of the list of sent frames that is not in the list, still in the page the list has for itself */
 static int test_tail_set(const char *val, const struct kernel_param *kp)
@@ -592,8 +592,8 @@ static int rdp_restart_locked(struct rdp_priv *p)
 	rdp_block_down = true;
 	err = rdp_block_reset(p);
 #ifdef RDP_TEST
-	if (!err && test_fail[0] > 0) {
-		test_fail[0]--;
+	if (!err && rdp_test_fail[0] > 0) {
+		rdp_test_fail[0]--;
 		err = -EIO;
 	}
 #endif
@@ -610,8 +610,8 @@ static int rdp_restart_locked(struct rdp_priv *p)
 	rdd_tm_restart_clear();
 	err = rdp_start(p, p->mhz);
 #ifdef RDP_TEST
-	if (!err && test_fail[1] > 0) {
-		test_fail[1]--;
+	if (!err && rdp_test_fail[1] > 0) {
+		rdp_test_fail[1]--;
 		err = -EIO;
 	}
 #endif
@@ -1162,6 +1162,28 @@ static int rdp_proc_show(struct seq_file *s, void *unused)
 	return 0;
 }
 
+/* the CPU rings, the WAN's queue and its interface */
+static int rdp_rings_init(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	int err;
+
+	err = rdp_rx_init(dev);
+	if (!err)
+		err = rdp_tm_init(dev);
+	if (err)
+		return err;
+	/* what is left of an interface that failed goes now, the PHY above all: the switch needs it (rdp_wan_return()) */
+	if (!devres_open_group(dev, rdp_rings_init, GFP_KERNEL))
+		return -ENOMEM;
+	err = rdp_net_init(pdev);
+	if (err)
+		devres_release_group(dev, rdp_rings_init);
+	else
+		devres_close_group(dev, rdp_rings_init);
+	return err;
+}
+
 static int rdp_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1261,12 +1283,14 @@ static int rdp_probe(struct platform_device *pdev)
 	 * the Runner takes it now, before its interfaces exist. If that fails the WAN
 	 * stays on the switch and the Runner forwards nothing.
 	 */
-	if (rx && wan && rdp_wan_takeover(dev))
+	if (rx && wan && rdp_wan_takeover(dev)) {
 		dev_err(dev, "the WAN socket stays on the switch: the Runner stays idle\n");
-	else if (rx && (rdp_rx_init(dev) || rdp_tm_init(dev) || rdp_net_init(pdev)))
-		dev_err(dev, "CPU rings not set up\n");
-	else
+	} else if (rx && (err = rdp_rings_init(pdev))) {
+		dev_err(dev, "CPU rings not set up: %d\n", err);
+		rdp_wan_return(dev);
+	} else {
 		p->rx_up = rx;
+	}
 	p->wd_tx_new[0] = true;
 	p->wd_tx_new[1] = true;
 	if (p->rx_up && lan) {

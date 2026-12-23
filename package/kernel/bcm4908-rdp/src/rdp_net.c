@@ -374,6 +374,10 @@ int rdp_net_init(struct platform_device *pdev)
 		n->pause.autoneg = AUTONEG_ENABLE;
 	}
 
+#ifdef RDP_TEST
+	if (rdp_test_fail[2] > 0)
+		return -EIO;
+#endif
 	err = devm_register_netdev(dev, ndev);
 	if (err)
 		return err;

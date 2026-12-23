@@ -34,6 +34,7 @@ extern unsigned int rdp_runner_mhz;
 struct platform_device;
 int rdp_net_init(struct platform_device *pdev);
 int rdp_wan_takeover(struct device *dev);
+void rdp_wan_return(struct device *dev);
 int rdp_rx_init(struct device *dev);
 int rdp_rx_show(struct seq_file *s);
 struct dentry;
@@ -62,6 +63,7 @@ void rdp_tx_stats_show(struct seq_file *s);
 /* a reset of the Runner block with everything on top of it set up again; 0 or a negative error */
 int rdp_restart(void);
 #ifdef RDP_TEST
+extern int rdp_test_fail[3];
 void rdp_wd_test_give_up(void);
 #endif
 /* rdp_lan.c */
