@@ -24,6 +24,12 @@ is in the `bcm84881` driver (702), so 799 is not here.
 echo 1 > /sys/module/brcmfmac/parameters/bca_csimon
 ```
 
+With patch 818 this restarts the radio, and its networks are back after about 15 seconds:
+
+```
+echo 1 > /sys/kernel/debug/ieee80211/phy0/reset
+```
+
 The log then says `CSI monitor on`. Add an associated client (the MAC as 12 hex digits, here every 100 ms), start the
 monitor and read whole records:
 
