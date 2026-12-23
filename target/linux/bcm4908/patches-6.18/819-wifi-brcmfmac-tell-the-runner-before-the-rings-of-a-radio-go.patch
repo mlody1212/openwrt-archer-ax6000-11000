@@ -1,0 +1,334 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: tell the Runner before the rings of a radio go
+
+With Wi-Fi through the Runner the packet processor of the SoC reads the TX
+completions of a radio and writes frames into flowrings of its own, all of it
+by itself. Nobody told it when the radio was reset, through debugfs or after
+its firmware has crashed: the driver freed the rings, the Runner still had
+their addresses, and the calls between the two drivers used a protocol layer
+that may not be there any more.
+
+Add a callback that is called before anything is freed, and a lock that keeps
+a radio in place during such a call. The radio is taken off the list first, so
+that a call made meanwhile fails. After the reset it is on the list again when
+all of it is up, and the Runner takes it again.
+
+The removal of the driver and a start that failed go the same way, through the
+stop callback of the bus.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -2473,12 +2473,16 @@
+ }
+ 
+ 
++static void brcmf_pcie_rnr_down(struct brcmf_pciedev_info *devinfo);
++
+ static void brcmf_pcie_down(struct device *dev)
+ {
+ 	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
+ 	struct brcmf_pciedev *pcie_bus_dev = bus_if->bus_priv.pcie;
+ 	struct brcmf_pciedev_info *devinfo = pcie_bus_dev->devinfo;
+ 
++	/* the packet processor of the SoC first: it reads and writes the rings by itself */
++	brcmf_pcie_rnr_down(devinfo);
+ 	brcmf_pcie_fwcon_timer(devinfo, false);
+ 	/*
+ 	 * The rings are freed after this, and the poll reads them. A reset or
+@@ -3731,8 +3735,47 @@
+ #define BRCMF_PCIE_FW_CLM	2
+ #define BRCMF_PCIE_FW_TXCAP	3
+ 
+-/* The radios by PCIe domain, for the packet processor of the SoC */
++/*
++ * The radios by PCIe domain, for the packet processor of the SoC. With the lock
++ * held a radio that is here has its rings. The last lock of all: the packet
++ * processor holds its own when it calls here.
++ */
+ static struct brcmf_pciedev_info *brcmf_pcie_rnr_dev[2];
++static DEFINE_MUTEX(brcmf_pcie_rnr_lock);
++
++static void brcmf_pcie_rnr_up(struct brcmf_pciedev_info *devinfo)
++{
++	int radio = pci_domain_nr(devinfo->pdev->bus);
++
++	if (!devinfo->bca_ipc || radio >= ARRAY_SIZE(brcmf_pcie_rnr_dev))
++		return;
++	mutex_lock(&brcmf_pcie_rnr_lock);
++	/* a reset may have begun already */
++	if (devinfo->state == BRCMFMAC_PCIE_STATE_UP)
++		brcmf_pcie_rnr_dev[radio] = devinfo;
++	mutex_unlock(&brcmf_pcie_rnr_lock);
++}
++
++/* A reset, the removal, or a start that failed: the rings are about to go */
++static void brcmf_pcie_rnr_down(struct brcmf_pciedev_info *devinfo)
++{
++	struct brcmf_bus *bus_if = dev_get_drvdata(&devinfo->pdev->dev);
++	int radio = pci_domain_nr(devinfo->pdev->bus);
++	const struct brcmf_rnr_ops *ops = NULL;
++	void *priv = NULL;
++
++	if (radio >= ARRAY_SIZE(brcmf_pcie_rnr_dev))
++		return;
++	mutex_lock(&brcmf_pcie_rnr_lock);
++	if (brcmf_pcie_rnr_dev[radio] == devinfo) {
++		brcmf_pcie_rnr_dev[radio] = NULL;
++		ops = brcmf_msgbuf_rnr_user(bus_if->drvr, &priv);
++	}
++	mutex_unlock(&brcmf_pcie_rnr_lock);
++	/* without the lock, as it takes its own; whatever it calls here fails from now on */
++	if (ops && ops->gone)
++		ops->gone(priv);
++}
+ 
+ static void brcmf_pcie_setup(struct device *dev, int ret,
+ 			     struct brcmf_fw_request *fwreq)
+@@ -3833,8 +3876,7 @@
+ 	if (ret)
+ 		goto fail;
+ 
+-	if (devinfo->bca_ipc && pci_domain_nr(devinfo->pdev->bus) < ARRAY_SIZE(brcmf_pcie_rnr_dev))
+-		brcmf_pcie_rnr_dev[pci_domain_nr(devinfo->pdev->bus)] = devinfo;
++	brcmf_pcie_rnr_up(devinfo);
+ 
+ 	brcmf_pcie_bus_console_read(devinfo, false);
+ 
+@@ -4054,18 +4096,27 @@
+ /* Forward declaration for pci_match_id() call */
+ static const struct pci_device_id brcmf_pcie_devid_table[];
+ 
+-int brcmf_pcie_rnr_radio(struct device *dev)
++/* The radio of a device, kept there until brcmf_pcie_rnr_put(); an error leaves nothing to put */
++int brcmf_pcie_rnr_get(struct device *dev)
+ {
+ 	int domain;
+ 
+ 	if (!dev_is_pci(dev))
+ 		return -ENODEV;
+ 	domain = pci_domain_nr(to_pci_dev(dev)->bus);
+-	return domain < ARRAY_SIZE(brcmf_pcie_rnr_dev) && brcmf_pcie_rnr_dev[domain] ?
+-	       domain : -ENODEV;
++	mutex_lock(&brcmf_pcie_rnr_lock);
++	if (domain < ARRAY_SIZE(brcmf_pcie_rnr_dev) && brcmf_pcie_rnr_dev[domain])
++		return domain;
++	mutex_unlock(&brcmf_pcie_rnr_lock);
++	return -ENODEV;
+ }
+ 
+-int brcmf_rnr_get_info(unsigned int radio, struct brcmf_rnr_info *info)
++void brcmf_pcie_rnr_put(void)
++{
++	mutex_unlock(&brcmf_pcie_rnr_lock);
++}
++
++static int brcmf_pcie_rnr_info(unsigned int radio, struct brcmf_rnr_info *info)
+ {
+ 	struct brcmf_pciedev_info *devinfo;
+ 	struct brcmf_pcie_shared_info *shared;
+@@ -4090,8 +4141,19 @@
+ 	info->max_flowrings = shared->max_flowrings;
+ 	return 0;
+ }
++
++int brcmf_rnr_get_info(unsigned int radio, struct brcmf_rnr_info *info)
++{
++	int err;
++
++	mutex_lock(&brcmf_pcie_rnr_lock);
++	err = brcmf_pcie_rnr_info(radio, info);
++	mutex_unlock(&brcmf_pcie_rnr_lock);
++	return err;
++}
+ EXPORT_SYMBOL_GPL(brcmf_rnr_get_info);
+ 
++/* With the lock held */
+ static struct brcmf_pub *brcmf_pcie_rnr_drvr(unsigned int radio)
+ {
+ 	struct brcmf_bus *bus_if;
+@@ -4104,42 +4166,65 @@
+ 
+ int brcmf_rnr_start(unsigned int radio, const struct brcmf_rnr_ops *ops, void *priv, u16 *rd)
+ {
+-	struct brcmf_pub *drvr = brcmf_pcie_rnr_drvr(radio);
++	struct brcmf_pub *drvr;
++	int err;
+ 
+-	return drvr ? brcmf_msgbuf_rnr_start(drvr, ops, priv, rd) : -ENODEV;
++	mutex_lock(&brcmf_pcie_rnr_lock);
++	drvr = brcmf_pcie_rnr_drvr(radio);
++	err = drvr ? brcmf_msgbuf_rnr_start(drvr, ops, priv, rd) : -ENODEV;
++	mutex_unlock(&brcmf_pcie_rnr_lock);
++	return err;
+ }
+ EXPORT_SYMBOL_GPL(brcmf_rnr_start);
+ 
+ int brcmf_rnr_wake(unsigned int radio, u64 db_addr, u32 db_value)
+ {
+-	struct brcmf_pub *drvr = brcmf_pcie_rnr_drvr(radio);
++	struct brcmf_pub *drvr;
++	int err;
+ 
+-	return drvr ? brcmf_msgbuf_rnr_wake(drvr, db_addr, db_value) : -ENODEV;
++	mutex_lock(&brcmf_pcie_rnr_lock);
++	drvr = brcmf_pcie_rnr_drvr(radio);
++	err = drvr ? brcmf_msgbuf_rnr_wake(drvr, db_addr, db_value) : -ENODEV;
++	mutex_unlock(&brcmf_pcie_rnr_lock);
++	return err;
+ }
+ EXPORT_SYMBOL_GPL(brcmf_rnr_wake);
+ 
+ int brcmf_rnr_stop(unsigned int radio, u16 rd)
+ {
+-	struct brcmf_pub *drvr = brcmf_pcie_rnr_drvr(radio);
++	struct brcmf_pub *drvr;
++	int err;
+ 
+-	return drvr ? brcmf_msgbuf_rnr_stop(drvr, rd) : -ENODEV;
++	mutex_lock(&brcmf_pcie_rnr_lock);
++	drvr = brcmf_pcie_rnr_drvr(radio);
++	err = drvr ? brcmf_msgbuf_rnr_stop(drvr, rd) : -ENODEV;
++	mutex_unlock(&brcmf_pcie_rnr_lock);
++	return err;
+ }
+ EXPORT_SYMBOL_GPL(brcmf_rnr_stop);
+ 
+ int brcmf_rnr_tx_written(unsigned int radio, u16 *wr)
+ {
+-	struct brcmf_pub *drvr = brcmf_pcie_rnr_drvr(radio);
++	struct brcmf_pub *drvr;
++	int err;
+ 
+-	return drvr ? brcmf_msgbuf_rnr_tx_written(drvr, wr) : -ENODEV;
++	mutex_lock(&brcmf_pcie_rnr_lock);
++	drvr = brcmf_pcie_rnr_drvr(radio);
++	err = drvr ? brcmf_msgbuf_rnr_tx_written(drvr, wr) : -ENODEV;
++	mutex_unlock(&brcmf_pcie_rnr_lock);
++	return err;
+ }
+ EXPORT_SYMBOL_GPL(brcmf_rnr_tx_written);
+ 
+ void brcmf_rnr_detach(unsigned int radio)
+ {
+-	struct brcmf_pub *drvr = brcmf_pcie_rnr_drvr(radio);
++	struct brcmf_pub *drvr;
+ 
++	mutex_lock(&brcmf_pcie_rnr_lock);
++	drvr = brcmf_pcie_rnr_drvr(radio);
+ 	if (drvr)
+ 		brcmf_msgbuf_rnr_detach(drvr);
++	mutex_unlock(&brcmf_pcie_rnr_lock);
+ }
+ EXPORT_SYMBOL_GPL(brcmf_rnr_detach);
+ 
+@@ -4295,9 +4380,6 @@
+ 	struct brcmf_pciedev_info *devinfo;
+ 	struct brcmf_bus *bus;
+ 
+-	if (pci_domain_nr(pdev->bus) < ARRAY_SIZE(brcmf_pcie_rnr_dev))
+-		brcmf_pcie_rnr_dev[pci_domain_nr(pdev->bus)] = NULL;
+-
+ 	brcmf_dbg(PCIE, "Enter\n");
+ 
+ 	bus = dev_get_drvdata(&pdev->dev);
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.h
+@@ -12,12 +12,17 @@
+ };
+ 
+ #ifdef CONFIG_BRCMFMAC_PCIE
+-int brcmf_pcie_rnr_radio(struct device *dev);
++int brcmf_pcie_rnr_get(struct device *dev);
++void brcmf_pcie_rnr_put(void);
+ #else
+-static inline int brcmf_pcie_rnr_radio(struct device *dev)
++static inline int brcmf_pcie_rnr_get(struct device *dev)
+ {
+ 	return -ENODEV;
+ }
++
++static inline void brcmf_pcie_rnr_put(void)
++{
++}
+ #endif
+ 
+ #endif /* BRCMFMAC_PCIE_H */
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
+@@ -675,7 +675,8 @@
+ 	if (ndev->netdev_ops != &brcmf_netdev_ops_pri)
+ 		return -ENODEV;
+ 	ifp = netdev_priv(ndev);
+-	err = brcmf_pcie_rnr_radio(ifp->drvr->bus_if->dev);
++	/* the radio may be on its way out, with the flowrings */
++	err = brcmf_pcie_rnr_get(ifp->drvr->bus_if->dev);
+ 	if (err < 0)
+ 		return err;
+ 	*radio = err;
+@@ -684,6 +685,7 @@
+ 	netif_tx_lock_bh(ndev);
+ 	err = brcmf_msgbuf_rnr_flow_ring(ifp->drvr, ifp, da, ring_id);
+ 	netif_tx_unlock_bh(ndev);
++	brcmf_pcie_rnr_put();
+ 	return err;
+ }
+ EXPORT_SYMBOL_GPL(brcmf_rnr_flow_ring);
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -3254,6 +3254,18 @@
+ 	WRITE_ONCE(msgbuf->rnr_ops, NULL);
+ }
+ 
++/* Who takes the TX completions of this radio, NULL for nobody but the host */
++const struct brcmf_rnr_ops *brcmf_msgbuf_rnr_user(struct brcmf_pub *drvr, void **priv)
++{
++	struct brcmf_msgbuf *msgbuf;
++
++	if (!drvr || !brcmf_msgbuf_rnr_attached(drvr))
++		return NULL;
++	msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
++	*priv = msgbuf->rnr_priv;
++	return msgbuf->rnr_ops;
++}
++
+ bool brcmf_msgbuf_rnr_attached(struct brcmf_pub *drvr)
+ {
+ 	struct brcmf_msgbuf *msgbuf;
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h
+@@ -43,6 +43,7 @@
+ int brcmf_msgbuf_rnr_tx_written(struct brcmf_pub *drvr, u16 *wr);
+ void brcmf_msgbuf_rnr_detach(struct brcmf_pub *drvr);
+ bool brcmf_msgbuf_rnr_attached(struct brcmf_pub *drvr);
++const struct brcmf_rnr_ops *brcmf_msgbuf_rnr_user(struct brcmf_pub *drvr, void **priv);
+ int brcmf_msgbuf_rnr_setup_tc(struct brcmf_pub *drvr, struct net_device *ndev,
+ 			      enum tc_setup_type type, void *data);
+ int brcmf_msgbuf_rnr_flow_ring(struct brcmf_pub *drvr, struct brcmf_if *ifp,
+@@ -54,6 +55,11 @@
+ {
+ 	return false;
+ }
++
++static inline const struct brcmf_rnr_ops *brcmf_msgbuf_rnr_user(struct brcmf_pub *drvr, void **priv)
++{
++	return NULL;
++}
+ static inline int brcmf_msgbuf_rnr_setup_tc(struct brcmf_pub *drvr, struct net_device *ndev,
+ 					    enum tc_setup_type type, void *data)
+ {
+--- a/include/linux/brcmf_rnr.h
++++ b/include/linux/brcmf_rnr.h
+@@ -27,6 +27,11 @@
+ 	/* a flowring is about to open, or starts closing; runner: it is the Runner's */
+ 	void (*ring_state)(void *priv, u16 ring_id, dma_addr_t base, u16 items, u8 ifidx, bool runner, bool open);
+ 	int (*setup_tc)(void *priv, struct net_device *ndev, enum tc_setup_type type, void *data);
++	/*
++	 * The radio is reset or goes away, and its rings go with it: they may not be used any more once this returns.
++	 * May sleep. After a reset brcmf_rnr_get_info() and brcmf_rnr_start() work again when the radio is up.
++	 */
++	void (*gone)(void *priv);
+ };
+ 
+ int brcmf_rnr_get_info(unsigned int radio, struct brcmf_rnr_info *info);

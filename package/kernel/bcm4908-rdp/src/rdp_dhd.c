@@ -44,6 +44,17 @@ struct rdp_dhd_ring {
 	__be16 phy_items;
 };
 
+/*
+ * What the Runner has in place of the rings of a radio that is not there: every flowring disabled, and the indexes it
+ * reads stay at zero, so there is nothing to post or to take.
+ */
+struct rdp_dhd_parked {
+	struct rdp_dhd_ring table[RDP_DHD_RINGS];
+	__le16 read[RDP_DHD_RINGS];
+	__le16 written[RDP_DHD_RINGS];
+	__le32 doorbells[2];
+};
+
 struct rdp_dhd_radio {
 	unsigned int idx;
 	bool on, wanted, ready;
@@ -52,6 +63,8 @@ struct rdp_dhd_radio {
 	rdpa_dhd_wakeup_info_t wake;
 	struct rdp_dhd_ring *table;
 	dma_addr_t table_dma;
+	struct rdp_dhd_parked *parked;
+	dma_addr_t parked_dma;
 	u64 completions;
 	u16 wd_rd;
 	unsigned int wd_stuck;
@@ -169,7 +182,10 @@ static int rdp_dhd_setup_tc(void *priv, struct net_device *ndev, enum tc_setup_t
 	return rdp_flow_setup_tc(ndev, type, data);
 }
 
+static void rdp_dhd_gone(void *priv);
+
 static const struct brcmf_rnr_ops rdp_dhd_ops = {
+	.gone = rdp_dhd_gone,
 	.tx_complete = rdp_dhd_tx_complete,
 	.ring_state = rdp_dhd_ring_state,
 	.setup_tc = rdp_dhd_setup_tc,
@@ -228,6 +244,31 @@ static int rdp_dhd_configure(struct rdp_dhd_radio *r, u16 rd)
 	return 0;
 }
 
+/*
+ * The Runner keeps the addresses it was given: those of a radio that goes become those of memory that stays, so that
+ * nothing it might still do ends up in memory that is somebody else's by then. With the lock held.
+ */
+static void rdp_dhd_park(struct rdp_dhd_radio *r)
+{
+	dma_addr_t read = r->parked_dma + offsetof(struct rdp_dhd_parked, read);
+	dma_addr_t written = r->parked_dma + offsetof(struct rdp_dhd_parked, written);
+	dma_addr_t doorbells = r->parked_dma + offsetof(struct rdp_dhd_parked, doorbells);
+	rdpa_dhd_init_cfg_t cfg = {};
+
+	/* this sets the Runner's own indexes of the completions to zero as well, so there are none to read */
+	cfg.tx_complete_flow_ring_base_addr = (void *)(uintptr_t)r->parked_dma;
+	cfg.r2d_wr_arr_base_phys_addr = written;
+	cfg.r2d_rd_arr_base_phys_addr = read;
+	cfg.d2r_wr_arr_base_phys_addr = read;
+	cfg.d2r_rd_arr_base_phys_addr = written;
+	cfg.tx_post_mgmt_arr_base_addr = r->parked->table;
+	cfg.tx_post_mgmt_arr_base_phys_addr = r->parked_dma + offsetof(struct rdp_dhd_parked, table);
+	cfg.dongle_wakeup_register = doorbells;
+	cfg.dongle_wakeup_register_2 = doorbells + sizeof(r->parked->doorbells[0]);
+	cfg.flow_ring_format = RDP_DHD_FORMAT_CWI32;
+	rdd_dhd_hlp_cfg(r->idx, &cfg, 0);
+}
+
 static int rdp_dhd_take(struct rdp_dhd_radio *r)
 {
 	u16 rd;
@@ -244,13 +285,18 @@ static int rdp_dhd_take(struct rdp_dhd_radio *r)
 		brcmf_rnr_stop(r->idx, rd);
 		return err;
 	}
-	err = rdp_dhd_configure(r, rd);
+	/* from the start on rdp_dhd_gone() is called when it goes, and that waits for the lock: these are its rings of now */
+	err = brcmf_rnr_get_info(r->idx, &r->info);
+	if (!err)
+		err = rdp_dhd_configure(r, rd);
 	if (!err)
 		err = rdp_dhd_window(r->idx, true);
 	if (!err)
 		err = brcmf_rnr_wake(r->idx, r->wake.tx_complete_wakeup_register, r->wake.tx_complete_wakeup_value);
 	if (err) {
 		rdp_dhd_window(r->idx, false);
+		WRITE_ONCE(r->ready, false);
+		rdp_dhd_park(r);
 		rdp_hw_unlock();
 		brcmf_rnr_stop(r->idx, rd);
 		return err;
@@ -269,6 +315,7 @@ static int rdp_dhd_take(struct rdp_dhd_radio *r)
 static int rdp_dhd_prepare(struct rdp_dhd_radio *r, unsigned int radio)
 {
 	int err = brcmf_rnr_get_info(radio, &r->info);
+	unsigned int i;
 
 	if (err)
 		return err;
@@ -276,6 +323,13 @@ static int rdp_dhd_prepare(struct rdp_dhd_radio *r, unsigned int radio)
 		r->table = dma_alloc_coherent(r->info.dev, RDP_DHD_RINGS * sizeof(*r->table), &r->table_dma, GFP_KERNEL);
 		if (!r->table)
 			return -ENOMEM;
+	}
+	if (!r->parked) {
+		r->parked = dma_alloc_coherent(r->info.dev, sizeof(*r->parked), &r->parked_dma, GFP_KERNEL);
+		if (!r->parked)
+			return -ENOMEM;
+		for (i = 0; i < RDP_DHD_RINGS; i++)
+			r->parked->table[i].flags = cpu_to_be16(RDP_DHD_RING_DISABLED);
 	}
 	r->idx = radio;
 	r->wanted = true;
@@ -363,6 +417,35 @@ static void rdp_dhd_stop(struct rdp_dhd_radio *r)
 	rdp_hw_unlock();
 }
 
+/*
+ * The radio is reset, after a crash of its firmware for example, or goes away: its rings are freed when this returns, and
+ * the Runner reads and writes them by itself. It is taken again when it is back.
+ */
+static void rdp_dhd_gone(void *priv)
+{
+	struct rdp_dhd_radio *r = priv;
+
+	/* no new flows, then none of the old ones, then what is on its way; it will not finish anything now */
+	WRITE_ONCE(r->ready, false);
+	rdp_flow_wifi_radio_off(r->idx);
+	/* with the block off there is nothing to stop, and it forgets what it was given */
+	if (!rdp_hw_lock()) {
+		rdp_dhd_window(r->idx, false);
+		usleep_range(1000, 2000);
+		rdp_dhd_park(r);
+		rdp_dhd_release_one(r);
+		WRITE_ONCE(r->on, false);
+		rdp_hw_unlock();
+	}
+	/* the flowrings it had */
+	memset(r->table, 0, RDP_DHD_RINGS * sizeof(*r->table));
+	dev_info(r->info.dev, "the radio leaves the Runner\n");
+	if (READ_ONCE(rdp_dhd_live)) {
+		rdp_dhd_tries = 0;
+		mod_delayed_work(system_wq, &rdp_dhd_apply_work, 2 * HZ);
+	}
+}
+
 /* After it. Not when the watchdog gave up on the Runner: the radio is fine without it. */
 void rdp_dhd_resume(void)
 {
@@ -431,6 +514,9 @@ void rdp_dhd_exit(void)
 			dma_free_coherent(r->info.dev, RDP_DHD_RINGS * sizeof(*r->table), r->table, r->table_dma);
 			r->table = NULL;
 		}
+		if (r->parked)
+			dma_free_coherent(r->info.dev, sizeof(*r->parked), r->parked, r->parked_dma);
+		r->parked = NULL;
 	}
 }
 
@@ -455,8 +541,9 @@ static void rdp_dhd_apply_fn(struct work_struct *w)
 		if (READ_ONCE(rdp_dhd_held) ? rdp_dhd_prepare(r, i) : rdp_dhd_start(i))
 			left++;
 	}
-	if (left && ++rdp_dhd_tries < RDP_DHD_TRIES)
-		schedule_delayed_work(&rdp_dhd_apply_work, 2 * HZ);
+	/* it may be a long time before a radio comes back, or never: then once in a while */
+	if (left)
+		schedule_delayed_work(&rdp_dhd_apply_work, (++rdp_dhd_tries < RDP_DHD_TRIES ? 2 : 30) * HZ);
 }
 
 static int rdp_dhd_wifi_set(const char *val, const struct kernel_param *kp)
