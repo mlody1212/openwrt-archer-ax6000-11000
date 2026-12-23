@@ -1,6 +1,6 @@
 --- a/rdd_dhd_helper.c
 +++ b/rdd_dhd_helper.c
-@@ -657,14 +657,10 @@
+@@ -657,14 +657,21 @@
      } /* switch item_type */
  }
  
@@ -15,6 +15,32 @@
 -uint8_t * g_backup_queues_mem_phys_addr;
 -#define BQ_VTOP(val)  (bdmf_phys_addr_t)(( (uint32_t)val - (uint32_t)g_backup_queues_mem_virt_addr ) + (uint32_t)g_backup_queues_mem_phys_addr)
 -#endif
++
++/* a radio that comes or goes while another one is forwarded to leaves what they share alone: it is set up already */
++static int rdd_dhd_other_radio_enabled(uint32_t radio_idx)
++{
++    uint32_t i;
++
++    for (i = 0; i < RDPA_MAX_RADIOS; i++)
++        if (i != radio_idx && is_dhd_enabled[i])
++            return 1;
++    return 0;
++}
  
  int rdd_dhd_hlp_cfg(uint32_t radio_idx, rdpa_dhd_init_cfg_t *init_cfg, int enable)
  {
+@@ -829,8 +836,12 @@
+ #endif
+ #endif
+ 
+-    rdd_dhd_tx_post_descr_init((uint32_t *)(DEVICE_ADDRESS(RUNNER_PRIVATE_0_OFFSET) + DS_DHD_TX_POST_FLOW_RING_BUFFER_ADDRESS), init_cfg->flow_ring_format);
+-    rdd_dhd_tx_post_descr_init((uint32_t *)(DEVICE_ADDRESS(RUNNER_PRIVATE_1_OFFSET) + US_DHD_TX_POST_FLOW_RING_BUFFER_ADDRESS), init_cfg->flow_ring_format);
++    /* one buffer for each core, in which it puts together the next post for any radio */
++    if (!rdd_dhd_other_radio_enabled(radio_idx))
++    {
++        rdd_dhd_tx_post_descr_init((uint32_t *)(DEVICE_ADDRESS(RUNNER_PRIVATE_0_OFFSET) + DS_DHD_TX_POST_FLOW_RING_BUFFER_ADDRESS), init_cfg->flow_ring_format);
++        rdd_dhd_tx_post_descr_init((uint32_t *)(DEVICE_ADDRESS(RUNNER_PRIVATE_1_OFFSET) + US_DHD_TX_POST_FLOW_RING_BUFFER_ADDRESS), init_cfg->flow_ring_format);
++    }
+ 
+     rxp_flring_buffer_ptr = (RDD_DHD_RX_POST_FLOW_RING_BUFFER_DTS *)(DEVICE_ADDRESS(RUNNER_PRIVATE_1_OFFSET) + DHD_RX_POST_FLOW_RING_BUFFER_ADDRESS);
+     rxp_flring_entry_ptr =  &rxp_flring_buffer_ptr->entry[radio_idx].dhd_rx_post_descriptor;
