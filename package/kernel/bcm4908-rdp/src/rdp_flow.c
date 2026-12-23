@@ -260,6 +260,23 @@ static void rdp_flow_mangle(u8 *hdr, size_t len, const struct flow_action_entry 
 		hdr[act->mangle.offset + i] = (hdr[act->mangle.offset + i] & mask[i]) | (val[i] & ~mask[i]);
 }
 
+/* the addresses in the command list of a flow, the destination first: one for a radio has two bytes more before them */
+static const u8 *rdp_flow_addresses(const struct rdp_flow *fl)
+{
+	return fl->flow.context_entry.fc_ucast_flow_context_entry.command_list + (fl->wifi_radio >= 0 ? 8 : 6);
+}
+
+/* where its frames come in: those of the other direction to the address this one goes out with */
+static void rdp_flow_host_macs(const struct rdp_flow *fl)
+{
+	struct net_device *wan = rdp_net_wan();
+
+	rdp_flow_host_mac(rdp_flow_addresses(fl) + ETH_ALEN);
+	/* to a radio there is no other direction here: frames from the WAN come in to its address */
+	if (fl->wifi_radio >= 0 && wan)
+		rdp_flow_host_mac(wan->dev_addr);
+}
+
 static int rdp_flow_add_hw(struct rdp_flow *fl)
 {
 	int rc = rdd_connection_entry_add(&fl->flow, fl->dir);
@@ -614,11 +631,7 @@ static int rdp_flow_replace(struct flow_cls_offload *f, void *block)
 		fl->key.lookup_port = lookup;
 	}
 	if (!err) {
-		/* the other direction comes in to the address this one goes out with */
-		rdp_flow_host_mac(eth + ETH_ALEN);
-		/* to a radio there is no other direction here: frames from the WAN come in to its address */
-		if (wifi)
-			rdp_flow_host_mac(wan->dev_addr);
+		rdp_flow_host_macs(fl);
 		err = rdp_flow_add_hw(fl);
 	}
 	rdp_hw_unlock();
@@ -806,12 +819,11 @@ static void rdp_flow_move_work(struct work_struct *w)
 
 	mutex_lock(&rdp_flow_lock);
 	hash_for_each(rdp_flows, bkt, fl, node) {
-		const u8 *c = fl->flow.context_entry.fc_ucast_flow_context_entry.command_list;
 		struct flow_offload_tuple *tuple = (struct flow_offload_tuple *)fl->cookie;
 		struct flow_offload_tuple_rhash *thash;
 
 		if (fl->dir != rdpa_dir_ds || fl->ifindex_out == m->ifindex ||
-		    !ether_addr_equal(c + (fl->wifi_radio >= 0 ? 8 : 6), m->mac))
+		    !ether_addr_equal(rdp_flow_addresses(fl), m->mac))
 			continue;
 		/* it lives as long as its rule is here: the rule goes first, under this lock */
 		thash = container_of(tuple, struct flow_offload_tuple_rhash, tuple);
@@ -930,12 +942,10 @@ void rdp_flow_restart(void)
 	/* with the LAN on bcm4908_enet there is nothing for the Runner to forward */
 	if (READ_ONCE(rdp_lan_conduit) && !rdp_hw_lock()) {
 		hash_for_each(rdp_flows, bkt, fl, node) {
-			const u8 *c = fl->flow.context_entry.fc_ucast_flow_context_entry.command_list;
-
 			/* a flow to a radio not forwarded to any more, or one with mixed TOS, stays with the CPU */
 			if (fl->mixed || (fl->wifi_radio >= 0 && !rdp_dhd_ready(fl->wifi_radio)))
 				continue;
-			rdp_flow_host_mac(c + 6 + ETH_ALEN);
+			rdp_flow_host_macs(fl);
 			if (!rdp_flow_add_hw(fl))
 				back++;
 			cond_resched();
