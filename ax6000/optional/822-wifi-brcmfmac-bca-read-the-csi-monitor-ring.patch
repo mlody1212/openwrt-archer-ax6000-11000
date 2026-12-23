@@ -1,0 +1,164 @@
+From: Peter Bjursten <89664207+bjursten@users.noreply.github.com>
+Subject: [PATCH] wifi: brcmfmac: bca: read the CSI monitor ring (off by
+ default)
+
+The BCA firmware 17.10.188.75 of the BCM43684 contains Broadcom's
+channel state information monitor (csimon). For every measurement it
+writes a record of 2048 bytes into a ring of 32 records in HME region 5,
+which the driver already allocates. It only does so when the host acks
+bit 0 of dcap2 in hcap2, where the driver writes 0.
+
+With the module parameter bca_csimon=1 (writable, read when a dongle
+starts) the bit is acked, and root can read whole records from the
+binary sysfs file "csimon" of the PCI device. Userspace starts the
+monitor itself with the csimon iovar. Without the parameter hcap2 stays
+0, as before.
+
+The layout of the ring is csimon_ipc_hme_t in Broadcom's bcm_csimon.h
+(ISC licence), bcmdrivers/broadcom/net/wl/impl87/sys/src/include/ in the
+source release for ASUS routers. The ack in hcap2 follows dhd_pcie.c of
+the same release. No code was copied from either file.
+
+Signed-off-by: Peter Bjursten <89664207+bjursten@users.noreply.github.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -510,6 +510,7 @@
+ 	__le32 *hme_table;
+ 	dma_addr_t hme_table_pa;
+ 	u32 hme_bytes;
++	bool csimon;			/* hcap2 acked the CSI monitor */
+ 	u32 bca_flags;
+ 	u32 bca_dcap1;
+ 	u32 bca_hcap1;
+@@ -1360,12 +1361,95 @@
+ 	return sysfs_emit(buf, "%d\n", bus->bus_priv.pcie->devinfo->poll_cpu);
+ }
+ static DEVICE_ATTR_RO(poll_cpu);
++
++/* The channel state information monitor (csimon) of the BCA firmware, off by
++ * default. The dongle writes one record per measurement into a ring in HME
++ * region 5 (csimon_ipc_hme_t in Broadcom's bcm_csimon.h), but only when the
++ * host acks the capability in hcap2. Userspace reads whole records from the
++ * sysfs file "csimon" and starts the monitor with the csimon iovar. A guard
++ * zone of the same size follows the table: the dongle may write there.
++ */
++#define BRCMF_HME_USER_CSIMON			5
++#define BRCMF_BCA_DCAP2_OFFSET			0x54
++#define BRCMF_BCA_HCAP2_OFFSET			0x5c
++#define BRCMF_BCA_CAP2_CSI_MONITOR		BIT(0)
++#define BRCMF_CSIMON_TABLE_DADDR		8
++#define BRCMF_CSIMON_WRITE_IDX			64
++#define BRCMF_CSIMON_READ_IDX			128
++#define BRCMF_CSIMON_TABLE			192
++#define BRCMF_CSIMON_ITEM_SIZE			2048
++#define BRCMF_CSIMON_ITEMS			32
++#define BRCMF_CSIMON_BYTES			(BRCMF_CSIMON_TABLE + \
++						 2 * BRCMF_CSIMON_ITEMS * \
++						 BRCMF_CSIMON_ITEM_SIZE)
++
++static bool brcmf_bca_csimon;
++/* only read when a dongle starts */
++module_param_named(bca_csimon, brcmf_bca_csimon, bool, 0644);
++MODULE_PARM_DESC(bca_csimon, "Let a BCA firmware deliver channel state information from its next start (default off)");
++
++/* the ring's memory goes away with a bus reset, a reader may be in it */
++static DEFINE_MUTEX(brcmf_csimon_lock);
++
++static ssize_t csimon_read(struct file *file, struct kobject *kobj,
++			   const struct bin_attribute *attr, char *buf,
++			   loff_t off, size_t count)
++{
++	struct brcmf_bus *bus = dev_get_drvdata(kobj_to_dev(kobj));
++	struct brcmf_pciedev_info *devinfo;
++	size_t done = 0;
++	u32 rd, wr;
++	u8 *va;
++
++	if (!bus || !bus->bus_priv.pcie)
++		return -ENODEV;
++	if (count < BRCMF_CSIMON_ITEM_SIZE)
++		return -EINVAL;
++	devinfo = bus->bus_priv.pcie->devinfo;
++
++	guard(mutex)(&brcmf_csimon_lock);
++	va = devinfo->hme[BRCMF_HME_USER_CSIMON].va;
++	if (!devinfo->csimon || !va)
++		return -EOPNOTSUPP;
++	/* the dongle has not set the ring up yet */
++	if (!READ_ONCE(*(__le32 *)(va + BRCMF_CSIMON_TABLE_DADDR)))
++		return 0;
+ 
++	wr = le32_to_cpu(READ_ONCE(*(__le32 *)(va + BRCMF_CSIMON_WRITE_IDX)));
++	rd = le32_to_cpu(READ_ONCE(*(__le32 *)(va + BRCMF_CSIMON_READ_IDX)));
++	if (wr >= BRCMF_CSIMON_ITEMS || rd >= BRCMF_CSIMON_ITEMS)
++		return -EIO;
++	/* the records before the index that announces them */
++	dma_rmb();
++	while (rd != wr && count - done >= BRCMF_CSIMON_ITEM_SIZE) {
++		memcpy(buf + done, va + BRCMF_CSIMON_TABLE +
++		       rd * BRCMF_CSIMON_ITEM_SIZE, BRCMF_CSIMON_ITEM_SIZE);
++		done += BRCMF_CSIMON_ITEM_SIZE;
++		rd = (rd + 1) % BRCMF_CSIMON_ITEMS;
++	}
++	/* the copies are done before the dongle may reuse the slots */
++	dma_mb();
++	WRITE_ONCE(*(__le32 *)(va + BRCMF_CSIMON_READ_IDX), cpu_to_le32(rd));
++	return done;
++}
++
++static const BIN_ATTR(csimon, 0400, csimon_read, NULL, 0);
++
+ static struct attribute *brcmf_pcie_attrs[] = {
+ 	&dev_attr_poll_cpu.attr,
+ 	NULL
+ };
+-ATTRIBUTE_GROUPS(brcmf_pcie);
++
++static const struct bin_attribute *const brcmf_pcie_bin_attrs[] = {
++	&bin_attr_csimon,
++	NULL
++};
++
++static const struct attribute_group brcmf_pcie_group = {
++	.attrs = brcmf_pcie_attrs,
++	.bin_attrs = brcmf_pcie_bin_attrs,
++};
++__ATTRIBUTE_GROUPS(brcmf_pcie);
+ 
+ static void brcmf_pcie_poll_rearm(struct brcmf_pciedev_info *devinfo, u32 done)
+ {
+@@ -2194,6 +2278,8 @@
+ 	struct device *dev = &devinfo->pdev->dev;
+ 	u32 i;
+ 
++	guard(mutex)(&brcmf_csimon_lock);
++	devinfo->csimon = false;
+ 	for (i = 0; i < BRCMF_HME_USERS_MAX; i++) {
+ 		struct brcmf_pcie_hme_region *r = &devinfo->hme[i];
+ 
+@@ -3144,8 +3230,22 @@
+ 			devinfo->bca_hcap1 |= BRCMF_PCIE_HCAP1_HOST_MEM_EXTN;
+ 		brcmf_pcie_write_tcm32(devinfo, sharedram_addr + 0x58,
+ 				       devinfo->bca_hcap1);
+-		/* hcap2 (pcie_ipc+0x5c) = 0 — no secondary host caps (stock writes 0). */
+-		brcmf_pcie_write_tcm32(devinfo, sharedram_addr + 0x5c, 0);
++		/* hcap2 (pcie_ipc+0x5c) = 0 — no secondary host caps (stock writes 0),
++		 * except the CSI monitor when asked for (bca_csimon).
++		 */
++		if (brcmf_bca_csimon) {
++			u32 dcap2 = brcmf_pcie_read_tcm32(devinfo, sharedram_addr +
++							  BRCMF_BCA_DCAP2_OFFSET);
++
++			devinfo->csimon = (dcap2 & BRCMF_BCA_CAP2_CSI_MONITOR) &&
++				devinfo->hme[BRCMF_HME_USER_CSIMON].va &&
++				devinfo->hme[BRCMF_HME_USER_CSIMON].len >=
++				BRCMF_CSIMON_BYTES;
++			dev_info(&devinfo->pdev->dev, "CSI monitor %s (dcap2=0x%08x)\n",
++				 devinfo->csimon ? "on" : "not available", dcap2);
++		}
++		brcmf_pcie_write_tcm32(devinfo, sharedram_addr + BRCMF_BCA_HCAP2_OFFSET,
++				       devinfo->csimon ? BRCMF_BCA_CAP2_CSI_MONITOR : 0);
+ 		/* host_physaddrhi (pcie_ipc+0x60) = 0. RE'd from dhd_bus_init: it sets
+ 		 * *(bus+0x334)=0 then dhd_bus_cmn_writeshared(...,0x18) -> pcie_ipc+0x60.
+ 		 * GPL bcmpcie.h names it "fixed host hi32 address CWI": in BCA/CWI mode the
