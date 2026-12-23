@@ -45,6 +45,41 @@ sqm_bypassed() {
 	[ -n "$out" ] && echo "$out"
 }
 
+# Sockets 5-8 ("sw") are part of the LAN. A new configuration has them in the bridge (board.d), one kept from an
+# image without the Runner does not. Only once: whoever takes "sw" out again keeps it out. There is no log yet when
+# this runs at boot, so its lines go to the kernel's.
+sockets58() {
+	local lan s p ports
+
+	[ "$(uci -q get bcm4908-rdp.main.sw_in_lan)" = 1 ] && return 0
+	[ -e /sys/class/net/sw ] || return 0
+	uci -q set bcm4908-rdp.main=runner
+	uci -q set bcm4908-rdp.main.sw_in_lan=1
+	uci -q commit bcm4908-rdp
+	# in use already: in a bridge, with a VLAN or on its own. A device section with its name only sets its address
+	uci -q show network | grep -qE "\\.(ports|device|ifname)=(.*[ '])?'?sw([.:][^ ']*)?[ ']" && return 0
+	lan=$(uci -q get network.lan.device)
+	lan=${lan%%.*}
+	for s in $(uci -q show network | sed -n 's/^network\.\([^.=]*\)=device$/\1/p'); do
+		[ "$(uci -q get "network.$s.name")" = "$lan" ] && [ "$(uci -q get "network.$s.type")" = bridge ] || continue
+		# with VLANs on the bridge "sw" needs one of them, and which one only the user knows
+		if uci -q show network | grep -q '=bridge-vlan$'; then
+			echo "bcm4908-rdp: sockets 5-8 (sw) are not in the LAN yet: add sw to a VLAN of $lan" > /dev/kmsg
+			return 0
+		fi
+		# a list, or by hand one string with all of them: add_list alone would make that a single port
+		ports=$(uci -q get "network.$s.ports")
+		uci -q delete "network.$s.ports"
+		for p in $ports sw; do
+			uci -q add_list "network.$s.ports=$p"
+		done
+		uci -q commit network
+		echo "bcm4908-rdp: sockets 5-8 (sw) added to $lan" > /dev/kmsg
+		return 0
+	done
+	echo "bcm4908-rdp: sockets 5-8 (sw) are not in the LAN yet: no bridge $lan to add sw to" > /dev/kmsg
+}
+
 apply() {
 	local enabled lan wifi pct up sqm line
 
@@ -59,6 +94,7 @@ apply() {
 	[ "${#up}" -le 7 ] && [ "$up" -le 2097000 ] || up=0
 	# off must not take the WAN away: the module stays, only the forwarding leaves the hardware
 	if [ -e "$WAN_ON_RUNNER" ]; then
+		sockets58
 		sqm=$(sqm_bypassed "$lan" "$wifi")
 		if [ "$enabled" = 1 ] && [ -n "$sqm" ]; then
 			[ "$(cat "$SQM_STATE" 2>/dev/null)" = "$sqm" ] ||

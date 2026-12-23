@@ -61,12 +61,9 @@ ax6000/scripts/runner-microcode.py --gpl ../vendor/gpl --router 192.168.1.1
 `dmesg` then says `datapath up`, and LuCI has a page under Network -> Runner. `--remove` takes the microcode off again;
 the software flow offloading that the driver turned on stays on (LuCI: Network -> Firewall).
 
-With settings kept from an image without the Runner, LAN sockets 5-8 are not in the LAN yet. Add their port once:
-
-```sh
-uci add_list network.@device[0].ports='sw'   # br-lan
-uci commit network && /etc/init.d/network reload
-```
+With settings kept from an image without the Runner, LAN sockets 5-8 are added to the LAN bridge at the first start,
+once: take their port, `sw`, out of the bridge and it stays out. With VLANs on the bridge nothing is added, as only you
+know which one they belong to; the log says so.
 
 ## Reporting problems
 
