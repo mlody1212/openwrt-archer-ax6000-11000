@@ -116,9 +116,31 @@ and LAN 5-8 work at the same time, so there is nothing to choose.
 
 The first time, and to recover a router, flash it from the bootloader (CFE) over TFTP. Give the PC the address
 192.168.0.66 (netmask 255.255.255.0) and serve the image from a TFTP server under the name `AX6000v1_tp_recovery.bin`
-(Archer AX11000 v1: `AX11000v1_tp_recovery.bin`). Connect the PC to the router (on the Archer AX6000 v1 to one of the
-LAN sockets 1-4), unplug the router's power, hold Reset, plug the power back in and let Reset go after 5-10 seconds:
-the CFE fetches the file and writes it. Later images can go in with `sysupgrade` from OpenWrt.
+(Archer AX11000 v1: `AX11000v1_tp_recovery.bin`). Connect the PC to one of the LAN sockets 1-4, unplug the router's
+power, hold Reset, plug the power back in and let Reset go after 5-10 seconds: the CFE fetches the file and writes it.
+Later images can go in with `sysupgrade` from OpenWrt.
+
+From Windows, with Tftpd64, this has always worked for me. On Linux, three things can get in the way:
+
+- The CFE repeats its request while the link comes back, so the TFTP server can get it twice. If the server answers both
+  with a block size negotiation, the CFE gives up (`FW Recovery Fail.Err -22` on the serial console). dnsmasq needs
+  `--tftp-no-blocksize`, `in.tftpd` from tftp-hpa needs `--refuse blksize`. Do not use atftpd (0.8.2): it still sends
+  such an answer with `--no-blksize`.
+- The CFE restarts the switch, and NetworkManager takes the address off the card when the link goes down, even one set by
+  hand.
+- A firewall has to let TFTP in, with ufw for example `ufw allow 69/udp`.
+
+These commands, run as root, take care of the first two. CARD is the network card and FOLDER holds the image, readable
+for all:
+
+    nmcli device set CARD managed no
+    ip addr flush dev CARD
+    ip addr add 192.168.0.66/24 dev CARD
+    ip link set CARD up
+    dnsmasq --no-daemon --conf-file=/dev/null --port=0 --user=root --interface=CARD --bind-dynamic \
+        --enable-tftp --tftp-no-blocksize --tftp-root=FOLDER
+
+Afterwards `nmcli device set CARD managed yes` gives the card back.
 
 First boot: 192.168.1.1 (Archer AX11000 v1: 192.168.2.1), root without a password, Wi-Fi off. To turn it on, set a key first (Network > Wireless > Edit), then press Enable.
 
