@@ -18,8 +18,11 @@ country" below).
 Tested on 22 December 2026 on one Archer AX6000 v1, with one Wi-Fi client (an Intel AX200) and a PC on LAN socket 1:
 WPA2 on 2.4 and 5 GHz, up to 1.28 Gb/s at 160 MHz; WPA3 and WPA2/WPA3 mixed on 2.4 GHz; two networks on one radio; a
 simulated radar; a client that moves from a LAN socket to Wi-Fi; LAN at 941 Mb/s. On 15 December the WAN linked at
-2.5 Gb/s. Not tested on this version: the throughput of the 2.5G WAN, many clients at once, and the Archer AX11000 v1
-(its image builds, but has not been flashed on one).
+2.5 Gb/s. Not tested on this version: the throughput of the 2.5G WAN and many clients at once.
+
+The Archer AX11000 v1 was tried by a user on the version of 24 December 2026 (issue #4): installed with the TFTP recovery
+and used as an access point with all three radios on. A night of torrents from one PC on channel 36 at 160 MHz went
+without a problem. The change of 26 December to the PCIe windows has not been tested on an Archer AX11000 v1 yet.
 
 Report problems with this port here, not to OpenWrt: OpenWrt does not support these routers.
 
