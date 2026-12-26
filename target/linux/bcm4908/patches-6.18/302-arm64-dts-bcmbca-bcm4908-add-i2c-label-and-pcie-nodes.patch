@@ -11,6 +11,14 @@ The PCIe MEM windows are at 0xC0000000, 0xD0000000, 0xE0000000 which
 are outside the soc bus ranges (0x00..0x281000), so the nodes must live
 at the root level.
 
+The windows have the same address on the PCI side as on the CPU side, as in
+Broadcom's 4908.dtsi, so that they do not lie over the RAM. The inbound
+window maps the RAM from PCI address 0 on, and where the BARs of a card lie
+over it, the DMA of that card does not reach the RAM. Until 26 December 2026
+the windows started at PCI address 0, which hid the first 10 MiB of the RAM
+from the radios: the kernel and 508 KiB of other pages. Tested on the Archer
+AX6000 v1 with a ring of the BCM43684 under the window and beside it.
+
 The register window is 0xa000 long, as in Broadcom's 4908.dtsi: the core's
 CPU_INTR1 interrupt controller at 0x9400, which gates the MSI block's
 output, lies past the 0x9310 that pcie-brcmstb itself needs.
@@ -52,7 +60,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
 +		bus-range = <0x00 0xff>;
 +		#address-cells = <3>;
 +		#size-cells = <2>;
-+		ranges = <0x02000000 0x0 0x00000000  0x0 0xc0000000  0x0 0x10000000>;
++		ranges = <0x02000000 0x0 0xc0000000  0x0 0xc0000000  0x0 0x10000000>;
 +		interrupts = <GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>;
 +		interrupt-names = "pcie";
 +		resets = <&pcie_reset 0>;
@@ -68,7 +76,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
 +		bus-range = <0x00 0xff>;
 +		#address-cells = <3>;
 +		#size-cells = <2>;
-+		ranges = <0x02000000 0x0 0x00000000  0x0 0xd0000000  0x0 0x10000000>;
++		ranges = <0x02000000 0x0 0xd0000000  0x0 0xd0000000  0x0 0x10000000>;
 +		interrupts = <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>;
 +		interrupt-names = "pcie";
 +		resets = <&pcie_reset 1>;
@@ -84,7 +92,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
 +		bus-range = <0x00 0xff>;
 +		#address-cells = <3>;
 +		#size-cells = <2>;
-+		ranges = <0x02000000 0x0 0x00000000  0x0 0xe0000000  0x0 0x10000000>;
++		ranges = <0x02000000 0x0 0xe0000000  0x0 0xe0000000  0x0 0x10000000>;
 +		interrupts = <GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH>;
 +		interrupt-names = "pcie";
 +		resets = <&pcie_reset 2>;
