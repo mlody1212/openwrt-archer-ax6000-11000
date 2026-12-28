@@ -44,7 +44,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  static void brcmf_bca_config_rsnxe(struct brcmf_if *ifp,
  				   const struct cfg80211_beacon_data *beacon)
  {
-@@ -6860,6 +6879,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+@@ -6843,6 +6862,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
  			goto exit;
  		}
  		brcmf_bca_config_rsnxe(ifp, &settings->beacon);
@@ -52,7 +52,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  
  		/* On DOWN the firmware removes the WEP keys, reconfigure
  		 * them if they were set.
-@@ -7519,6 +7539,24 @@ static s32 brcmf_notify_sae_assoc(struct
+@@ -7502,6 +7522,24 @@ static s32 brcmf_notify_sae_assoc(struct
  	    e->status != BRCMF_E_STATUS_SUCCESS)
  		return 0;
  

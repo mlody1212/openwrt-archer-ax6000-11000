@@ -242,7 +242,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	if (sme->channel_hint)
  		chan = sme->channel_hint;
  
-@@ -10085,6 +10111,9 @@ static int brcmf_setup_wiphy(struct wiph
+@@ -10068,6 +10094,9 @@ static int brcmf_setup_wiphy(struct wiph
  			WIPHY_FLAG_HAVE_AP_SME |
  			WIPHY_FLAG_OFFCHAN_TX |
  			WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL;

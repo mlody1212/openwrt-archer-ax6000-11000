@@ -200,7 +200,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	/* BCA firmware builds the RSN element of its beacons itself and sets
  	 * pre-authentication there for 802.1X by default; a station compares
  	 * the element with hostapd's in message 3/4 of the 4-way handshake and
-@@ -9649,10 +9752,17 @@ static int brcmf_setup_wiphy(struct wiph
+@@ -9632,10 +9735,17 @@ static int brcmf_setup_wiphy(struct wiph
  	wiphy->n_addresses = i;
  
  	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;

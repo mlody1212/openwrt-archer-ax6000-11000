@@ -13,7 +13,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
 ---
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
-@@ -10199,6 +10199,12 @@
+@@ -10182,6 +10182,12 @@
  	}
  	wiphy->addresses = drvr->addresses;
  	wiphy->n_addresses = i;

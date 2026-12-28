@@ -89,7 +89,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  
  	switch (type) {
  	case NL80211_TX_POWER_AUTOMATIC:
-@@ -10854,7 +10872,7 @@
+@@ -10837,7 +10855,7 @@
  				 int idx, struct survey_info *info)
  {
  	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
@@ -98,7 +98,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	struct brcmf_chanim_us_le *st;
  	struct ieee80211_channel *chan;
  	struct brcmu_chan ch;
-@@ -10864,6 +10882,8 @@
+@@ -10847,6 +10865,8 @@
  
  	if (idx)
  		return -ENOENT;
@@ -107,7 +107,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	if (cfg->bca_survey.channel &&
  	    time_before(jiffies, cfg->bca_survey_at + HZ / 2)) {
  		*info = cfg->bca_survey;
-@@ -10930,7 +10950,7 @@
+@@ -10913,7 +10933,7 @@
  			   int idx, struct survey_info *info)
  {
  	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
@@ -116,7 +116,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	struct brcmf_dump_survey survey = {};
  	struct ieee80211_supported_band *band;
  	enum nl80211_band band_id;
-@@ -10939,6 +10959,8 @@
+@@ -10922,6 +10942,8 @@
  	int err;
  
  	brcmf_dbg(TRACE, "Enter: channel idx=%d\n", idx);
@@ -125,7 +125,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  
  	/* Do not run survey when VIF in CONNECTING / CONNECTED states */
  	if ((test_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state)) ||
-@@ -11093,7 +11115,7 @@
+@@ -11076,7 +11098,7 @@
  					struct regulatory_request *req)
  {
  	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
@@ -134,7 +134,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	struct brcmf_pub *drvr = cfg->pub;
  	struct brcmf_fil_country_le ccreq;
  	s32 err;
-@@ -11103,6 +11125,10 @@
+@@ -11086,6 +11108,10 @@
  	if (cfg->txpwr_max_chan)
  		cfg->txpwr_max_chan->max_power = cfg->txpwr_max_dbm;
  

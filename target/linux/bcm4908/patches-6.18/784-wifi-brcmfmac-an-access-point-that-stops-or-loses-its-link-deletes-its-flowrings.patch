@@ -43,7 +43,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  		if (memcmp(search->mac, peer, ETH_ALEN) == 0) {
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
-@@ -7044,6 +7044,8 @@ static int brcmf_cfg80211_stop_ap(struct
+@@ -7027,6 +7027,8 @@ static int brcmf_cfg80211_stop_ap(struct
  			if (err < 0)
  				bphy_err(drvr, "bss %d down failed (%d)\n",
  					 ifp->bsscfgidx, err);
@@ -52,7 +52,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  			brcmf_vif_clear_mgmt_ies(ifp->vif);
  			clear_bit(BRCMF_VIF_STATUS_AP_CREATED,
  				  &ifp->vif->sme_state);
-@@ -7052,6 +7054,8 @@ static int brcmf_cfg80211_stop_ap(struct
+@@ -7035,6 +7037,8 @@ static int brcmf_cfg80211_stop_ap(struct
  		}
  		if (ifp->vif->mbss) {
  			err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_DOWN, 1);
@@ -61,7 +61,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  			return err;
  		}
  
-@@ -7067,6 +7071,10 @@ static int brcmf_cfg80211_stop_ap(struct
+@@ -7050,6 +7054,10 @@ static int brcmf_cfg80211_stop_ap(struct
  		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_DOWN, 1);
  		if (err < 0)
  			bphy_err(drvr, "BRCMF_C_DOWN error %d\n", err);
@@ -72,7 +72,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_AP, 0);
  		if (err < 0)
  			bphy_err(drvr, "setting AP mode failed %d\n", err);
-@@ -8597,7 +8605,16 @@ brcmf_notify_connect_status(struct brcmf
+@@ -8580,7 +8588,16 @@ brcmf_notify_connect_status(struct brcmf
  	    (e->event_code == BRCMF_E_DEAUTH_IND) ||
  	    (e->event_code == BRCMF_E_DISASSOC_IND) ||
  	    ((e->event_code == BRCMF_E_LINK) && (!e->flags))) {

@@ -89,7 +89,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  static s32
  brcmf_parse_vndr_ies(const u8 *vndr_ie_buf, u32 vndr_ie_len,
  		     struct parsed_vndr_ies *vndr_ies)
-@@ -6568,6 +6608,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+@@ -6551,6 +6591,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
  			bphy_err(drvr, "brcmf_parse_configure_security error\n");
  			goto exit;
  		}
@@ -97,7 +97,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  
  		/* On DOWN the firmware removes the WEP keys, reconfigure
  		 * them if they were set.
-@@ -7007,6 +7048,29 @@ brcmf_cfg80211_mgmt_tx(struct wiphy *wip
+@@ -6990,6 +7031,29 @@ brcmf_cfg80211_mgmt_tx(struct wiphy *wip
  					GFP_KERNEL);
  free:
  		kfree(af_params);
@@ -127,7 +127,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	} else {
  		brcmf_dbg(TRACE, "Unhandled, fc=%04x!!\n", mgmt->frame_control);
  		brcmf_dbg_hex_dump(true, buf, len, "payload, len=%zu\n", len);
-@@ -7117,6 +7181,100 @@ static s32 brcmf_notify_bsstrans_resp(st
+@@ -7100,6 +7164,100 @@ static s32 brcmf_notify_bsstrans_resp(st
  	return 0;
  }
  
@@ -228,7 +228,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  static int brcmf_cfg80211_set_cqm_rssi_range_config(struct wiphy *wiphy,
  						    struct net_device *ndev,
  						    s32 rssi_low, s32 rssi_high)
-@@ -8418,6 +8576,15 @@ static void brcmf_register_event_handler
+@@ -8401,6 +8559,15 @@ static void brcmf_register_event_handler
  	if (cfg->pub->fweh->num_event_codes > BRCMF_E_BSSTRANS_RESP)
  		brcmf_fweh_register(cfg->pub, BRCMF_E_BSSTRANS_RESP,
  				    brcmf_notify_bsstrans_resp);

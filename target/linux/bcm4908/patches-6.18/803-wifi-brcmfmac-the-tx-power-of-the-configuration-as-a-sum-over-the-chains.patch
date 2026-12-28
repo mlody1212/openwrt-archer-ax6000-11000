@@ -168,7 +168,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	err = brcmf_fil_iovar_int_get(vif->ifp, "qtxpower", &qdbm);
  	if (err) {
  		bphy_err(drvr, "error (%d)\n", err);
-@@ -7038,6 +7125,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+@@ -7021,6 +7108,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
  	brcmf_config_ap_mgmt_ie(ifp->vif, &settings->beacon);
  	set_bit(BRCMF_VIF_STATUS_AP_CREATED, &ifp->vif->sme_state);
  	brcmf_net_setcarrier(ifp, true);
@@ -176,7 +176,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	brcmf_set_txpwr(cfg, false);
  
  exit:
-@@ -8564,6 +8652,8 @@ brcmf_bss_connect_done(struct brcmf_cfg8
+@@ -8547,6 +8635,8 @@ brcmf_bss_connect_done(struct brcmf_cfg8
  			brcmf_update_bss_info(cfg, ifp);
  			set_bit(BRCMF_VIF_STATUS_CONNECTED,
  				&ifp->vif->sme_state);
@@ -185,7 +185,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  			conn_params.status = WLAN_STATUS_SUCCESS;
  		} else {
  			clear_bit(BRCMF_VIF_STATUS_EAP_SUCCESS,
-@@ -10879,6 +10969,10 @@ static void brcmf_cfg80211_reg_notifier(
+@@ -10862,6 +10952,10 @@ static void brcmf_cfg80211_reg_notifier(
  	s32 err;
  	int i;
  

@@ -128,7 +128,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  }
  
  static s32
-@@ -7019,6 +7038,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+@@ -7002,6 +7021,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
  	brcmf_config_ap_mgmt_ie(ifp->vif, &settings->beacon);
  	set_bit(BRCMF_VIF_STATUS_AP_CREATED, &ifp->vif->sme_state);
  	brcmf_net_setcarrier(ifp, true);
@@ -136,7 +136,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  
  exit:
  	if ((err) && (!mbss)) {
-@@ -10258,9 +10278,15 @@ default_conf_out:
+@@ -10241,9 +10261,15 @@ default_conf_out:
  
  static s32 __brcmf_cfg80211_up(struct brcmf_if *ifp)
  {

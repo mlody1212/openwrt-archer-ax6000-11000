@@ -339,7 +339,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	drvr->proto->tx_stats = brcmf_msgbuf_tx_stats;
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
-@@ -8580,6 +8580,11 @@ brcmf_notify_connect_status_ap(struct br
+@@ -8563,6 +8563,11 @@ brcmf_notify_connect_status_ap(struct br
  		sinfo->assoc_req_ies_len = e->datalen;
  		generation++;
  		sinfo->generation = generation;

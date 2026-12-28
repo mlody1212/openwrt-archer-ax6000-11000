@@ -42,7 +42,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	cfg->dfs_idle_polls = 0;
  	wiphy_info(cfg->wiphy, "DFS: %u MHz: CAC by the firmware\n",
  		   cfg->dfs_chandef.chan->center_freq);
-@@ -6365,7 +6365,7 @@ static void brcmf_zwd_start(struct brcmf
+@@ -6348,7 +6348,7 @@ static void brcmf_zwd_start(struct brcmf
  	cfg->zwd_state = BRCMF_ZWD_START;
  	cfg->zwd_fails = 0;
  	cfg->dfs_state = BRCMF_DFS_UNKNOWN;
@@ -51,7 +51,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	cfg->dfs_radar_reported = false;
  	clear_bit(BRCMF_DFS_EVT_RADAR, &cfg->dfs_events);
  	clear_bit(BRCMF_DFS_EVT_BW_UPGRADE, &cfg->dfs_events);
-@@ -6472,7 +6472,7 @@ static void brcmf_dfs_stop(struct brcmf_
+@@ -6455,7 +6455,7 @@ static void brcmf_dfs_stop(struct brcmf_
  		brcmf_fil_iovar_int_set(netdev_priv(ndev), "dfs_ap_move",
  					BRCMF_DFS_AP_MOVE_ABORT);
  	cfg->zwd_state = BRCMF_ZWD_OFF;
@@ -60,7 +60,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  	cfg->dfs_ndev = NULL;
  }
  
-@@ -6536,7 +6536,7 @@ static void brcmf_dfs_work(struct wiphy
+@@ -6519,7 +6519,7 @@ static void brcmf_dfs_work(struct wiphy
  			cfg80211_cac_event(ndev, &cfg->dfs_chandef,
  					   NL80211_RADAR_CAC_ABORTED,
  					   GFP_KERNEL, 0);
@@ -69,7 +69,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  		}
  		/* With the zero-wait DFS the firmware falls back to the narrow
  		 * channel and keeps the non-occupancy period itself. Reported,
-@@ -6559,7 +6559,7 @@ static void brcmf_dfs_work(struct wiphy
+@@ -6542,7 +6542,7 @@ static void brcmf_dfs_work(struct wiphy
  			cfg80211_cac_event(ndev, &cfg->dfs_chandef,
  					   NL80211_RADAR_CAC_ABORTED,
  					   GFP_KERNEL, 0);
@@ -78,7 +78,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  		}
  		cfg->dfs_chandef = now;
  		cfg->dfs_radar_reported = false;
-@@ -6611,7 +6611,7 @@ static void brcmf_dfs_work(struct wiphy
+@@ -6594,7 +6594,7 @@ static void brcmf_dfs_work(struct wiphy
  				   cfg->dfs_chandef.chan->center_freq);
  		cfg80211_cac_event(ndev, &cfg->dfs_chandef,
  				   NL80211_RADAR_CAC_FINISHED, GFP_KERNEL, 0);
