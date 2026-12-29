@@ -25,7 +25,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
 ---
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
-@@ -6373,9 +6373,17 @@ static void brcmf_zwd_schedule(struct brcmf_cfg80211_info *cfg,
+@@ -6356,9 +6356,17 @@ static void brcmf_zwd_schedule(struct brcmf_cfg80211_info *cfg,
  static void brcmf_zwd_failed(struct brcmf_cfg80211_info *cfg,
  			     const char *what)
  {
@@ -46,7 +46,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  
  	if (cfg->zwd_fails < U8_MAX)
  		cfg->zwd_fails++;
-@@ -6456,11 +6464,51 @@ static void brcmf_dfs_stop(struct brcmf_cfg80211_info *cfg,
+@@ -6439,11 +6447,51 @@ static void brcmf_dfs_stop(struct brcmf_cfg80211_info *cfg,
  	if (cfg->zwd_state == BRCMF_ZWD_MOVING)
  		brcmf_fil_iovar_int_set(netdev_priv(ndev), "dfs_ap_move",
  					BRCMF_DFS_AP_MOVE_ABORT);
@@ -98,7 +98,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  /* The access point stops, but its radio stays on the channel for the others:
   * only the poll rests until brcmf_dfs_resume(), a background CAC goes on.
   */
-@@ -6873,8 +6921,9 @@ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
+@@ -6856,8 +6904,9 @@ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
  	int is_11d;
  	bool supports_11d;
  	bool closednet;
@@ -109,7 +109,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  
  	brcmf_dbg(TRACE, "ctrlchn=%d, center=%d, bw=%d, beacon_interval=%d, dtim_period=%d,\n",
  		  settings->chandef.chan->hw_value,
-@@ -7016,8 +7065,11 @@ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
+@@ -6999,8 +7048,11 @@ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
  			goto exit;
  		}
  		if (!mbss) {
@@ -123,7 +123,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  			if (zwd)
  				chanspec = chandef_to_chanspec(&cfg->d11inf,
  							       &zwd_fb);
-@@ -7141,9 +7193,11 @@ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
+@@ -7124,9 +7176,11 @@ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
  		if (dfs)
  			brcmf_dfs_start(cfg, ndev, &settings->chandef);
  		else if (zwd)
@@ -136,7 +136,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  
  		brcmf_bca_probereq_events(cfg);
  
-@@ -10473,6 +10527,8 @@ static s32 __brcmf_cfg80211_down(struct brcmf_if *ifp)
+@@ -10456,6 +10510,8 @@ static s32 __brcmf_cfg80211_down(struct brcmf_if *ifp)
  
  	brcmf_abort_scanning(cfg);
  	clear_bit(BRCMF_VIF_STATUS_READY, &ifp->vif->sme_state);

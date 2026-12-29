@@ -20,7 +20,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
 ---
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
-@@ -5995,6 +5995,33 @@ module_param_named(bca_pspretend, brcmf_
+@@ -5983,6 +5983,33 @@ module_param_named(bca_pspretend, brcmf_
  MODULE_PARM_DESC(bca_pspretend,
  		 "BCA firmware AP: PS pretend retry limit at the next AP start, 0 = off (-1: firmware default)");
  
@@ -54,7 +54,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  #define BRCMF_STBC_TX_AUTO		-1
  #define BRCMF_STBC_RX_ONE_STREAM	1
  /* "he" iovar sub-commands (wl_he_cmd_t), "twt" sub-command (wl_twt_cmd) */
-@@ -6798,6 +6825,8 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+@@ -6781,6 +6808,8 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
  			if (err < 0)
  				goto exit;
  			brcmf_bca_ap_config(ifp);
@@ -63,7 +63,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  		}
  		brcmf_config_ap_rrm(ifp, &settings->beacon, true);
  		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
-@@ -6893,7 +6922,9 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+@@ -6876,7 +6905,9 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
  			(void)brcmf_fil_iovar_int_set(ifp, "ap_isolate", 0);
  			(void)brcmf_fil_bsscfg_int_set(ifp, "wmf_bss_enable", 0);
  			(void)brcmf_fil_iovar_int_set(ifp, "wet", 0);

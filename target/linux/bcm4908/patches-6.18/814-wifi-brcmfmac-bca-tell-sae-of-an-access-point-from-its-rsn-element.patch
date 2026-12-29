@@ -56,7 +56,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  static void brcmf_bca_config_rsnxe(struct brcmf_if *ifp,
  				   const struct cfg80211_beacon_data *beacon)
  {
-@@ -7004,6 +6989,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+@@ -6987,6 +6972,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
  		if (profile->use_fwauth == 0)
  			profile->use_fwauth = BIT(BRCMF_PROFILE_FWAUTH_NONE);
  
@@ -64,7 +64,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  		err = brcmf_parse_configure_security(ifp, settings,
  						     NL80211_IFTYPE_AP);
  		if (err < 0) {
-@@ -7011,7 +6997,6 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+@@ -6994,7 +6980,6 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
  			goto exit;
  		}
  		brcmf_bca_config_rsnxe(ifp, &settings->beacon);

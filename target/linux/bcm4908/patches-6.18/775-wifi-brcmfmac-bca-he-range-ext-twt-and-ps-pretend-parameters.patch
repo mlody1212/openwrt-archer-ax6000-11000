@@ -24,7 +24,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
 ---
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
-@@ -5971,10 +5971,36 @@ module_param_named(he_features, brcmf_bc
+@@ -5959,10 +5959,36 @@ module_param_named(he_features, brcmf_bc
  MODULE_PARM_DESC(he_features,
  		 "BCA firmware AP: HE feature bits for the next AP start (-1: firmware default)");
  
@@ -62,7 +62,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  
  struct brcmf_he_xtlv_u32_le {
  	__le16 id;
-@@ -5982,6 +6008,28 @@ struct brcmf_he_xtlv_u32_le {
+@@ -5970,6 +5996,28 @@ struct brcmf_he_xtlv_u32_le {
  	__le32 val;
  };
  
@@ -91,9 +91,9 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  static void brcmf_bca_ap_config(struct brcmf_if *ifp)
  {
  	struct brcmf_pub *drvr = ifp->drvr;
-@@ -6005,6 +6053,17 @@ static void brcmf_bca_ap_config(struct b
- 		bphy_err(drvr, "airtime fairness %s: %d (non-fatal)\n",
- 			 brcmf_bca_atf ? "on" : "off", err);
+@@ -5988,6 +6036,17 @@ static void brcmf_bca_ap_config(struct b
+ 		bphy_err(drvr, "STBC %s: %d (non-fatal)\n",
+ 			 brcmf_bca_stbc ? "on" : "off", err);
  
 +	brcmf_bca_xtlv_u8(ifp, "he", BRCMF_HE_CMD_RANGE_EXT,
 +			  brcmf_bca_he_range_ext);

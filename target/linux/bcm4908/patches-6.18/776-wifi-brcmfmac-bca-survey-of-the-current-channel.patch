@@ -21,7 +21,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
 ---
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
-@@ -10447,6 +10447,118 @@ brcmf_set_channel(struct brcmf_cfg80211_
+@@ -10430,6 +10430,118 @@ brcmf_set_channel(struct brcmf_cfg80211_
  	return err;
  }
  
@@ -140,7 +140,7 @@ Signed-off-by: mlody1212 <kudzo51@gmail.com>
  static int
  brcmf_cfg80211_dump_survey(struct wiphy *wiphy, struct net_device *ndev,
  			   int idx, struct survey_info *info)
-@@ -10785,6 +10897,8 @@ struct brcmf_cfg80211_info *brcmf_cfg802
+@@ -10768,6 +10880,8 @@ struct brcmf_cfg80211_info *brcmf_cfg802
  #endif
  	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_DUMP_OBSS))
  		ops->dump_survey = brcmf_cfg80211_dump_survey;
