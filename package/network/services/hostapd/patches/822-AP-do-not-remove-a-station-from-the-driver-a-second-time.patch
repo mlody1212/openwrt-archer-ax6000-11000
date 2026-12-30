@@ -1,0 +1,69 @@
+From: Peter Bjursten <89664207+bjursten@users.noreply.github.com>
+Subject: [PATCH] AP: Do not remove a station from the driver a second time
+
+ap_sta_remove() removes a station from the driver after a local
+disassociation, for example when a new association on another BSS prunes
+the old one. A driver with its own SME sends a frame to the station for
+that, and reports the station as gone when the frame is done.
+hostapd_notif_disassoc() then frees the station, and ap_free_sta()
+removes it from the driver once more.
+
+A station that sleeps on the old channel keeps the first frame waiting.
+It goes out when the station comes back, so the report arrives while the
+station authenticates and associates again. The second removal then ends
+the new association 1 ms after it was made, and the station has to start
+over. Seen with brcmfmac on a station that went from 5 GHz to 2.4 GHz
+and back within 2 seconds: 0.8 s until the next try succeeded.
+
+Remember that the driver was told, and leave out the second removal. A
+new association clears the mark. Drivers that leave the MLME to hostapd
+do not report a removed station, so nothing changes for them.
+
+Signed-off-by: Peter Bjursten <89664207+bjursten@users.noreply.github.com>
+---
+--- a/src/ap/drv_callbacks.c
++++ b/src/ap/drv_callbacks.c
+@@ -426,6 +426,7 @@ int hostapd_notif_assoc(struct hostapd_d
+ 		 * will not remove the STA immediately.
+ 		 */
+ 		sta->timeout_next = STA_NULLFUNC;
++		sta->drv_removed = 0;
+ 	} else if (!hostapd_acceptable_sta_addr(hapd, addr, addr, false)) {
+ 		wpa_printf(MSG_INFO, "STA " MACSTR " not allowed to connect",
+ 			   MAC2STR(addr));
+--- a/src/ap/sta_info.c
++++ b/src/ap/sta_info.c
+@@ -283,6 +283,14 @@ static void __ap_free_sta(struct hostapd
+ 	}
+ #endif /* CONFIG_IEEE80211BE */
+ 
++	/*
++	 * A driver with its own SME sends a frame for each removal. A second
++	 * one, after the driver has reported the first as done, would reach a
++	 * station that is already on its way back.
++	 */
++	if (sta->drv_removed)
++		return;
++
+ 	hostapd_drv_sta_remove(hapd, sta->addr);
+ }
+ 
+@@ -1241,6 +1249,8 @@ static int ap_sta_remove(struct hostapd_
+ 		return -1;
+ 	}
+ 	sta->added_unassoc = 0;
++	if (!(hapd->iface->drv_flags & WPA_DRIVER_FLAGS_AP_MLME))
++		sta->drv_removed = 1;
+ 	return 0;
+ }
+ 
+--- a/src/ap/sta_info.h
++++ b/src/ap/sta_info.h
+@@ -180,6 +180,7 @@ struct sta_info {
+ 	unsigned int ecsa_supported:1;
+ 	unsigned int bss_transition_supported:1;
+ 	unsigned int added_unassoc:1;
++	unsigned int drv_removed:1; /* the driver was told to remove it */
+ 	unsigned int pending_wds_enable:1;
+ 	unsigned int power_capab:1;
+ 	unsigned int agreed_to_steer:1;
