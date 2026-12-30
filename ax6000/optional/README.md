@@ -12,6 +12,7 @@ Here:
 - `807`: test knob that holds back the read index of the TX completion ring (`txcpl_hold_test`), to reproduce the
   stall that 806 handles. It applies on top of 806;
 - `822`: reads the channel state information (CSI) monitor of the 43684 firmware. Off by default, see below.
+- `sta-release/`: not a patch but a small daemon, for two or more routers on one network. See below.
 
 The older WAN bring-up diagnostics (799) were written for the old `bcm5499x` driver. Since 2026-11-09 the BCM54991E
 is in the `bcm84881` driver (702), so 799 is not here.
@@ -49,3 +50,24 @@ memory. The ring holds 32 records, so read it several times a second.
 - The firmware takes at most ten clients per radio.
 - Stopping and then starting the monitor with ten clients in the list took a radio down once. Remove the clients
   first, or leave it running.
+
+## sta-release: clients that go from one router to another
+
+With management frame protection (WPA3 or WPA2/WPA3 mixed), the firmware refuses a client that it still has as
+associated, and first sends it up to four SA Query requests, 200 ms apart. A client that comes back to a router it has
+just left waits for that.
+
+`sta-release` watches the bridge. When such a client shows up on another port and stays there for a second, it asks
+`hostapd` to remove the old association. All it needs is in the default image. Install it on each router:
+
+```
+scp -O sta-release root@<router>:/usr/sbin/sta-release
+scp -O sta-release.init root@<router>:/etc/init.d/sta-release
+ssh root@<router> 'chmod +x /usr/sbin/sta-release /etc/init.d/sta-release; /etc/init.d/sta-release enable; /etc/init.d/sta-release start'
+```
+
+`logread -e sta-release` shows what it has done, and `sta-release -n` only logs what it would do.
+
+- It leaves a change of band on the same router to `hostapd`.
+- It knows the Wi-Fi interfaces by their names, `phy0-ap0` and so on. Interfaces with other names are left alone.
+- It stops for five minutes after 30 clients in one minute.
