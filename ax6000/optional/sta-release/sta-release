@@ -1,0 +1,89 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: GPL-2.0-only
+// sta-release: remove the old association of a client that has gone to another router.
+//
+// With management frame protection the firmware refuses a client it still has as associated (status 30), and first
+// sends it up to four SA Query requests, 200 ms apart. A client that goes back and forth between two routers waits
+// for that each time. The bridge sees at once that the client has moved, so the old association can go before the
+// client comes back.
+//
+// Only touches clients with management frame protection that the bridge has seen leave their Wi-Fi port.
+// hostapd handles a change of band on the same router itself.
+//   sta-release       run
+//   sta-release -n    only log what it would do
+import * as rtnl from 'rtnl';
+import * as uloop from 'uloop';
+import * as ubus from 'ubus';
+import * as log from 'log';
+
+const DRY_RUN = ARGV[0] == '-n';
+const DELAY = 1000;	// ms the client has to stay away. The firmware sometimes reports an association that isn't one;
+			// a client in use has then sent something here, and is back on its port
+const MAX_RELEASES = 30;	// per minute; more than that is a fault in the network, not people walking
+const PAUSE = 300000;	// ms
+
+let bus, ports = {}, seen = {}, released = [], paused_until = 0;
+
+function now() { let c = clock(true); return c[0] * 1000 + int(c[1] / 1000000); }
+function note(s) { log.syslog(log.LOG_INFO, s); }
+function is_wireless(dev) { return !!match(dev ?? '', /^phy[0-9]+-ap[0-9]+$/); }
+
+function is_protected(dev, mac) {
+	let c = bus.call('hostapd.' + dev, 'get_clients')?.clients?.[mac];
+	return !!(c?.assoc && c?.mfp);
+}
+
+function release(mac, dev) {
+	let t = now();
+	if (t < paused_until) return;
+	released = filter(released, (x) => t - x < 60000);
+	if (length(released) >= MAX_RELEASES) {
+		paused_until = t + PAUSE;
+		return note(`more than ${MAX_RELEASES} clients in a minute, pausing for five minutes`);
+	}
+	push(released, t);
+	if (!DRY_RUN)
+		// silent: hostapd asks the firmware only once. Otherwise it asks two or three times, and the last
+		// one can remove a client that has just come back
+		bus.call('hostapd.' + dev, 'del_client', { addr: mac, reason: 8, deauth: false, silent: true });
+	note(`${mac} has moved from ${dev} to ${seen[mac]?.dev}: ${DRY_RUN ? 'would remove' : 'removed'} the old association`);
+}
+
+function check(mac, dev) {	// has the client left dev, and stayed away the whole time?
+	let s = seen[mac];
+	if (!ports[mac]?.[dev] || is_wireless(s.dev) || now() - s.t < DELAY - 50) return;
+	delete ports[mac][dev];
+	if (!length(ports[mac])) delete ports[mac];
+	if (is_protected(dev, mac)) release(mac, dev);	// only asked now: when the client arrives, hostapd doesn't know yet
+}
+
+function client_seen(mac, dev) {
+	if (is_wireless(dev)) {
+		ports[mac] ??= {};
+		ports[mac][dev] = true;
+	} else if (!ports[mac]) {
+		return;		// wired, or never associated here
+	}
+	seen[mac] = { dev, t: now() };
+	if (is_wireless(dev)) return;
+	for (let port in ports[mac]) {
+		let old = port;
+		uloop.timer(DELAY, () => check(mac, old));
+	}
+}
+
+function neighbour(m) {	// only the entries of the bridge, not the IP neighbours
+	m = m?.msg ?? m;
+	if (m?.master && m?.lladdr && m?.dev) client_seen(lc(m.lladdr), m.dev);
+}
+
+uloop.init();
+log.openlog('sta-release', log.LOG_PID, log.LOG_DAEMON);
+bus = ubus.connect();
+if (!bus) die('no answer from ubus');
+const C = rtnl.const;
+let listener = rtnl.listener(neighbour, [ C.RTM_NEWNEIGH ], [ C.RTNLGRP_NEIGH ]);
+if (!listener) die('cannot listen to the bridge: ' + rtnl.error());
+for (let m in rtnl.request(C.RTM_GETNEIGH, C.NLM_F_DUMP, { family: C.AF_BRIDGE }) ?? []) neighbour(m);
+note(`started${DRY_RUN ? ' (log only)' : ''}, ${length(ports)} Wi-Fi clients`);
+uloop.run();

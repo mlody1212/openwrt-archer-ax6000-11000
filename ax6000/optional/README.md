@@ -12,6 +12,9 @@ one, copy it into `target/linux/bcm4908/patches-6.18/` of this tree and rebuild 
 
 The test knob 789 is part of the series on this branch.
 
+`sta-release/` is not a patch but a small daemon, for two or more routers on one network. See below. It has not been
+tried with the microcode of the Runner yet.
+
 ## 822: channel state information
 
 `bca_csimon` is read when a radio starts, so set it and restart that radio:
@@ -45,3 +48,24 @@ memory. The ring holds 32 records, so read it several times a second.
 - The firmware takes at most ten clients per radio.
 - Stopping and then starting the monitor with ten clients in the list took a radio down once. Remove the clients
   first, or leave it running.
+
+## sta-release: clients that go from one router to another
+
+With management frame protection (WPA3 or WPA2/WPA3 mixed), the firmware refuses a client that it still has as
+associated, and first sends it up to four SA Query requests, 200 ms apart. A client that comes back to a router it has
+just left waits for that.
+
+`sta-release` watches the bridge. When such a client shows up on another port and stays there for a second, it asks
+`hostapd` to remove the old association. All it needs is in the default image. Install it on each router:
+
+```
+scp -O sta-release root@<router>:/usr/sbin/sta-release
+scp -O sta-release.init root@<router>:/etc/init.d/sta-release
+ssh root@<router> 'chmod +x /usr/sbin/sta-release /etc/init.d/sta-release; /etc/init.d/sta-release enable; /etc/init.d/sta-release start'
+```
+
+`logread -e sta-release` shows what it has done, and `sta-release -n` only logs what it would do.
+
+- It leaves a change of band on the same router to `hostapd`.
+- It knows the Wi-Fi interfaces by their names, `phy0-ap0` and so on. Interfaces with other names are left alone.
+- It stops for five minutes after 30 clients in one minute.
