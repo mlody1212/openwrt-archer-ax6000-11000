@@ -123,6 +123,9 @@ The first time, and to recover a router, flash it from the bootloader (CFE) over
 power, hold Reset, plug the power back in and let Reset go after 5-10 seconds: the CFE fetches the file and writes it.
 Later images can go in with `sysupgrade` from OpenWrt.
 
+Do not run `apk upgrade` on the router. It takes the packages from OpenWrt's daily snapshots, and they do not fit an
+image that was built earlier. To update, build a new image and flash it with `sysupgrade`.
+
 From Windows, with Tftpd64, this has always worked for me. On Linux, three things can get in the way:
 
 - The CFE repeats its request while the link comes back, so the TFTP server can get it twice. If the server answers both
