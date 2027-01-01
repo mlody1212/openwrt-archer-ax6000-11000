@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
 # Put the vendor firmware files into this tree - they are not part of the repository (ax6000/FIRMWARE.md) - and
 # check each one against ax6000/firmware.sha256. The source is a checkout of the private firmware repository or
 # any directory with the tree's layout: <dir>/package/... or <dir>/tree/package/...

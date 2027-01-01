@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
 # Apply the port's patches to the OpenWrt feeds, after ./scripts/feeds update: every ax6000/feed-patches/<feed>/*.patch
 # goes into feeds/<feed>. A patch that is already in stays as it is, so the script can run again.
 # usage: ax6000/scripts/apply-feed-patches.sh
