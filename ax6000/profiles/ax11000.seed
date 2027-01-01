@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+#
 # TP-Link Archer AX11000 v1 - first test image (2026-09-30). Goes AFTER base/dev/bt: it switches the device
 # profile from the AX6000 to the AX11000 (every TARGET_DEVICES image of the target is built anyway).
 # CONFIG_TARGET_bcm4908_generic_DEVICE_tplink_archer-ax6000-v1 is not set

@@ -26,6 +26,22 @@ without a problem. The change of 26 December to the PCIe windows has not been te
 
 Report problems with this port here, not to OpenWrt: OpenWrt does not support these routers.
 
+## Firmware and rights
+
+I have asked TP-Link and people at Broadcom about the firmware files. TP-Link says that they are Broadcom's proprietary
+software (`ax6000/FIRMWARE.md`). I have no permission to pass them on, so they are not in this repository, and I do not
+share images that contain them. A script takes the files from the vendors' own downloads instead.
+
+I have also written to the Free Software Foundation (FSF), the Free Software Foundation Europe (FSFE) and the Software
+Freedom Conservancy. The FSF and the FSFE answered. They did not give legal advice, but the FSF recommended asking the
+copyright holders, and the FSFE recommended REUSE (https://reuse.software), a licence note for every file. I do both:
+the port's own files in `ax6000/` follow REUSE.
+
+The changes to the Linux kernel go to the public kernel mailing lists, where its maintainers review them. Some of them
+are already in Linux.
+
+If you hold the rights to something here and see a problem, please open an issue. I will fix it right away.
+
 ---
 
 ## Building
@@ -122,6 +138,9 @@ The first time, and to recover a router, flash it from the bootloader (CFE) over
 (Archer AX11000 v1: `AX11000v1_tp_recovery.bin`). Connect the PC to one of the LAN sockets 1-4, unplug the router's
 power, hold Reset, plug the power back in and let Reset go after 5-10 seconds: the CFE fetches the file and writes it.
 Later images can go in with `sysupgrade` from OpenWrt.
+
+Do not run `apk upgrade` on the router. It takes the packages from OpenWrt's daily snapshots, and they do not fit an
+image that was built earlier. To update, build a new image and flash it with `sysupgrade`.
 
 From Windows, with Tftpd64, this has always worked for me. On Linux, three things can get in the way:
 

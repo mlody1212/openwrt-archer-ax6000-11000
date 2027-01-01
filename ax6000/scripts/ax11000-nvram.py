@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
 """Build the brcmfmac multi-device NVRAM for the TP-Link Archer AX11000 v1 (three BCM43684) from what the stock
 firmware 2.2.1 carries. extract-firmware.py --ax11000-bootfs --ax11000-rootfs calls it for the template form.
 

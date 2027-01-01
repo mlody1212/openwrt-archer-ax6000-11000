@@ -1,0 +1,48 @@
+# Copyright and licence information (https://reuse.software) for the files that cannot carry it themselves:
+# documentation, JSON, patches and checksums. All other files in this directory carry it in the file.
+# Check it with: reuse --root ax6000 lint
+version = 1
+
+# Documentation.
+[[annotations]]
+path = "**/*.md"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 mlody1212 <kudzo51@gmail.com>"
+SPDX-License-Identifier = "CC-BY-SA-4.0"
+
+# Checksums of the vendor files.
+[[annotations]]
+path = "*.sha256"
+SPDX-FileCopyrightText = "2026 mlody1212 <kudzo51@gmail.com>"
+SPDX-License-Identifier = "CC0-1.0"
+
+# Menu and ACL files of the LuCI applications, like the rest of LuCI.
+[[annotations]]
+path = "feed/luci-app-*/root/**/*.json"
+SPDX-FileCopyrightText = "2026 mlody1212 <kudzo51@gmail.com>"
+SPDX-License-Identifier = "Apache-2.0"
+
+# Patches for LuCI, under its licence.
+[[annotations]]
+path = "feed-patches/luci/*.patch"
+SPDX-FileCopyrightText = "2026 mlody1212 <kudzo51@gmail.com>"
+SPDX-License-Identifier = "Apache-2.0"
+
+# Patches for brcmfmac, under its licence.
+[[annotations]]
+path = ["optional/789-*.patch", "optional/807-*.patch"]
+SPDX-FileCopyrightText = "2026 mlody1212 <kudzo51@gmail.com>"
+SPDX-License-Identifier = "ISC"
+
+# A patch for brcmfmac by Peter Bjursten.
+[[annotations]]
+path = "optional/822-*.patch"
+SPDX-FileCopyrightText = "2026 Peter Bjursten"
+SPDX-License-Identifier = "ISC"
+
+# The sta-release daemon by Peter Bjursten.
+[[annotations]]
+path = "optional/sta-release/*"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Peter Bjursten"
+SPDX-License-Identifier = "GPL-2.0-only"

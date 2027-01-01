@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
 """Rebuild the vendor firmware files of ax6000/FIRMWARE.md from the vendors' own downloads.
 
 Each option names the directory of one vendor download, already unpacked (zip/tarball extracted; a firmware image's
